@@ -3,14 +3,14 @@ import { PanelLeftOpen, PanelLeftClose, Home, FileText, Settings, Plus, Users, P
 import { getAllProfilesWithHidden, getProfile, switchBusiness, getEnabledModules, getMenuOrder, getMenuHidden, getMenuDots, onMenuChanged, getAllBills, getAllProducts, getAllRecurring, getStockAlertSettings, runUpdateNow, getLockStatus, visibleProfiles, hasHiddenProfiles, openHiddenCompanies, isOpenedHidden, DATA_SAVED_EVENT, getBusinessType, setEnabledModules } from './store';
 import { counterSwitchPatch, isCounterType } from './utils/counter'; // v1.10.90 (#288 counter)
 import { slimSavedPictures } from './utils/slimPictures'; // v1.10.90 (ERR-122)
-import { isModuleEnabled, localToday, DOCS_URL, trackedStock } from './utils';
+import { isModuleEnabled, localToday, DOCS_URL, trackedStock, businessKeyOf } from './utils';
 import { orderedMenu } from './utils/businessTypes';
 import SidebarMenu, { NavDot } from './components/SidebarMenu';
 import MenuCustomise, { onOpenCustomiseMenu } from './components/MenuCustomise';
 import { hiddenItems } from './utils/menuGroups';
 import { findAttention, menuDots, rollupDot, readFiledMarks, readNewSeen, markNewSeen, NEW_IN } from './utils/attention';
 // v1.10.88 (#229) - expiry reminders, only with Settings -> Features -> Batch and expiry on.
-import { getAllPurchases, getAllDebitNotes } from './store';
+import { getAllPurchases, getAllDebitNotes, getMeta } from './store';
 import { batchesOn } from './components/useBatchStock';
 import { ExpiryNotices } from './components/BatchFields';
 import { getPrintSettings } from './utils/printSettings';
@@ -209,11 +209,9 @@ function App() {
       return saved ? JSON.parse(saved) : null;
     } catch { return null; }
   });
-  const [themeMode, setThemeMode] = useState(() => {
-    const v = localStorage.getItem(THEME_KEY);
-    return v === 'dark' || v === 'amoled' ? v : 'light';
+  const [darkMode, setDarkMode] = useState(() => {
+    return localStorage.getItem(THEME_KEY) === 'dark';
   });
-  const darkMode = themeMode !== 'light';
   const [showWelcome, setShowWelcome] = useState(false);
   // v1.10.89 (ERR-119) - a browser that has not been through the welcome: until
   // the profile says whether it is needed, the app does not show. On a slow PC
@@ -549,22 +547,16 @@ function App() {
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', darkMode ? 'dark' : 'light');
-    if (themeMode === 'amoled') document.documentElement.setAttribute('data-amoled', 'true');
-    else document.documentElement.removeAttribute('data-amoled');
-    localStorage.setItem(THEME_KEY, themeMode);
-    // v1.10.88 - Settings -> Appearance has a Theme switch too (utils/appLook.js).
-    window.dispatchEvent(new CustomEvent(THEME_EVENT, { detail: themeMode }));
+    localStorage.setItem(THEME_KEY, darkMode ? 'dark' : 'light');
+    // v1.10.88 - Settings -> Appearance has a Dark mode switch too (utils/appLook.js).
+    window.dispatchEvent(new CustomEvent(THEME_EVENT, { detail: darkMode }));
     // v1.10.85 - the Windows Setup's window turns its title bar dark too.
     try { window.chrome?.webview?.postMessage(`theme:${darkMode ? 'dark' : 'light'}`); } catch { /* not the Setup's window */ }
-  }, [themeMode, darkMode]);
+  }, [darkMode]);
 
-  // v1.10.88 - the Theme switch in Settings -> Appearance.
+  // v1.10.88 - the Dark mode switch in Settings -> Appearance.
   useEffect(() => {
-    const onTheme = (e) => {
-      const d = e.detail;
-      if (d === 'light' || d === 'dark' || d === 'amoled') setThemeMode(d);
-      else setThemeMode(d ? 'dark' : 'light');
-    };
+    const onTheme = (e) => setDarkMode(!!e.detail);
     window.addEventListener(THEME_EVENT, onTheme);
     return () => window.removeEventListener(THEME_EVENT, onTheme);
   }, []);
@@ -626,6 +618,19 @@ function App() {
     setProfile(await getProfile());
     setSwitches((n) => n + 1);
   }), []);
+  // v1.10.90 (#326) - a business given its own invoice numbering by the
+  // update (server.js assignOwnSeries) is told once, the first time it opens.
+  useEffect(() => {
+    const key = businessKeyOf(profile);
+    const seen = `fgsb.autoPrefixSeen.${key}`;
+    if (!key || localStorage.getItem(seen)) return;
+    getMeta('autoPrefixNotice').then((notice) => {
+      const prefix = notice?.[key];
+      if (!prefix) return;
+      localStorage.setItem(seen, '1');
+      toast(`${profile.businessName || 'This business'} now numbers its invoices on its own, starting ${prefix}, so they never mix with your other business. Change the prefix in Settings, Invoice number format.`, 'info', 12000);
+    }).catch(() => {});
+  }, [profile]);
   const handleSwitchProfile = async (bp) => {
     setShowProfileMenu(false);
     try {
@@ -936,12 +941,10 @@ function App() {
       setCurrentView('settings');
     }} />,
     darkMode: (
-      <button key={id} type="button" className={row}
-        onClick={() => setThemeMode((m) => (m === 'light' ? 'dark' : m === 'dark' ? 'amoled' : 'light'))}
-        title={`Theme: ${themeMode === 'amoled' ? 'AMOLED Black' : themeMode === 'dark' ? 'Dark' : 'Light'} (click to switch)`}
-        aria-label="Switch theme">
+      <button key={id} type="button" className={row} onClick={() => setDarkMode(d => !d)}
+        title={darkMode ? 'Switch to light mode' : 'Switch to dark mode'} aria-label={darkMode ? 'Light mode' : 'Dark mode'}>
         {darkMode ? <Sun size={18} aria-hidden="true" /> : <Moon size={18} aria-hidden="true" />}
-        <span className="pb-label">{themeMode === 'amoled' ? 'AMOLED Black' : themeMode === 'dark' ? 'Dark mode' : 'Light mode'}</span>
+        <span className="pb-label">{darkMode ? 'Light mode' : 'Dark mode'}</span>
       </button>
     ),
   })[id]).flat().filter(Boolean);
@@ -1200,7 +1203,7 @@ function App() {
             menu. v1.10.87 (maintainer) - on a PC it is in the top bar again,
             before Search; the menu keeps it on a phone (index.css). */}
         <div className="sidebar-free-row">
-
+          <span className="topbar-free" title="Free forever: no paid version, no locked features, no ads, no tracking. Works on this computer, even offline.">Free forever</span>
         </div>
 
         <div className="profile-switcher" ref={profileMenuRef} style={{ position: 'relative' }}>
@@ -1346,7 +1349,7 @@ function App() {
         <div className="app-topbar" ref={barRef}>
           <div className="page-bar-title" ref={setBarTitleEl} />
           {/* v1.10.87 (maintainer) - the promise, just before Search. */}
-
+          <span className="topbar-free topbar-free-bar" title="Free forever: no paid version, no locked features, no ads, no tracking. Works on this computer, even offline.">Free forever</span>
           {searchBox}
           <LockButton />
           <div className="page-bar-actions" ref={setBarActionsEl} />
@@ -1361,7 +1364,9 @@ function App() {
         <TempFolderBanner onOpenSettings={openSettingsSection} />
         <ErrorBoundary key={currentView} onHome={() => setCurrentView('dashboard')}>
         {currentView === 'dashboard' && (
-          <Dashboard onNew={handleNewInvoice} onEdit={handleEditInvoice} onPrint={handlePrintInvoice} onDuplicate={handleDuplicateInvoice} onConvert={handleConvertToInvoice} onOpenProducts={() => setCurrentView('inventory')} onOpenPurchases={() => setCurrentView('purchases')} onOpenSettings={() => setCurrentView('settings')} onOpenGuide={openDocs} onOpenSupport={() => setCurrentView('support')} activeProfile={profile} onOpenCashAccounts={openCashAccounts}
+          // v1.10.90 - read again when another business opens (`switches`, not
+          // businessKey: that would read everything twice as the app starts).
+          <Dashboard key={switches} onNew={handleNewInvoice} onEdit={handleEditInvoice} onPrint={handlePrintInvoice} onDuplicate={handleDuplicateInvoice} onConvert={handleConvertToInvoice} onOpenProducts={() => setCurrentView('inventory')} onOpenPurchases={() => setCurrentView('purchases')} onOpenSettings={() => setCurrentView('settings')} onOpenGuide={openDocs} onOpenSupport={() => setCurrentView('support')} activeProfile={profile} onOpenCashAccounts={openCashAccounts}
             onOpenCounter={showIfModule('counter') && canSee(staff, 'counter') && isCounterType(getBusinessType()) ? () => setCurrentView('counter') : undefined} />
         )}
         {currentView === 'new' && (
@@ -1393,9 +1398,6 @@ function App() {
         {currentView === 'expenses' && (
           <ExpenseTracker key={businessKey} />
         )}
-        {currentView === 'partyledger' && (
-          <PartyLedgerView key={businessKey} />
-        )}
         {/* v1.10.88 - Suppliers in the menu is this same screen, opened on its
             Suppliers tab. */}
         {(currentView === 'purchases' || currentView === 'suppliers') && (
@@ -1404,6 +1406,9 @@ function App() {
         )}
         {currentView === 'recurring' && (
           <RecurringInvoices key={businessKey} onEdit={handleEditInvoice} />
+        )}
+        {currentView === 'partyledger' && (
+          <PartyLedgerView key={businessKey} />
         )}
         {currentView === 'receipts' && (
           <ReceiptVoucher key={businessKey} />
