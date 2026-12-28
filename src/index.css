@@ -5049,8 +5049,9 @@ html[data-theme="dark"][data-amoled="true"] {
 html[data-theme="dark"][data-amoled="true"] body,
 html[data-theme="dark"][data-amoled="true"] .app-layout,
 html[data-theme="dark"][data-amoled="true"] .app-shell,
-html[data-theme="dark"][data-amoled="true"] .main-content {
-  background-color: #000000;
+html[data-theme="dark"][data-amoled="true"] .main-content,
+html[data-theme="dark"][data-amoled="true"] .dashboard-container {
+  background-color: #000000 !important;
 }
 html[data-theme="dark"][data-amoled="true"] .sidebar,
 html[data-theme="dark"][data-amoled="true"] .mobile-topbar,
@@ -5059,21 +5060,21 @@ html[data-theme="dark"][data-amoled="true"] .stat-card,
 html[data-theme="dark"][data-amoled="true"] .modal-content,
 html[data-theme="dark"][data-amoled="true"] .gear-panel,
 html[data-theme="dark"][data-amoled="true"] .combo-pop {
-  background-color: #121212;
-  border-color: #2a2a2a;
+  background-color: #121212 !important;
+  border-color: #2a2a2a !important;
 }
 html[data-theme="dark"][data-amoled="true"] .form-input,
 html[data-theme="dark"][data-amoled="true"] .search-input,
 html[data-theme="dark"][data-amoled="true"] .filter-select,
 html[data-theme="dark"][data-amoled="true"] .filter-date,
 html[data-theme="dark"][data-amoled="true"] .btn-secondary {
-  background-color: #1a1a1a;
-  border-color: #333333;
+  background-color: #1a1a1a !important;
+  border-color: #333333 !important;
 }
 html[data-theme="dark"][data-amoled="true"] .btn-secondary[aria-pressed="true"] {
-  background-color: var(--primary);
-  border-color: var(--primary);
-  color: #ffffff;
+  background-color: var(--primary) !important;
+  border-color: var(--primary) !important;
+  color: #ffffff !important;
 }
 html[data-theme="dark"][data-amoled="true"] .data-table th {
   background: #161616;
