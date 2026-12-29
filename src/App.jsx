@@ -822,7 +822,7 @@ function App() {
     new: { icon: Plus, label: 'New Invoice', onClick: handleNewInvoice },
     counter: { icon: Store, label: 'Counter' }, // v1.10.90 (#288 counter)
     clients: { icon: Users, label: 'Clients' },
-    partyledger: { icon: BookOpen, label: 'Party Ledger' },
+    partyledger: { icon: BookOpen, label: 'Ledger Book' },
     inventory: { icon: Package, label: 'Products' },
     expenses: { icon: Wallet, label: 'Expenses' },
     purchases: { icon: ShoppingCart, label: 'Purchases' },

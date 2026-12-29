@@ -101,6 +101,7 @@ export default function PartyLedgerView() {
       row.bills.push({
         id: b.id,
         date: b.invoiceDate || bd.invoiceDate || bd.date || b.date || '',
+        dueDate: bd.dueDate || bd.details?.dueDate || b.dueDate || '',
         invNo: bd.invoiceNumber || b.invoiceNumber || '-',
         amount: amt,
         items: Array.isArray(bd.items || b.items) ? (bd.items || b.items) : [],
@@ -146,11 +147,16 @@ export default function PartyLedgerView() {
     for (const b of activeParty.bills) left.push(b);
 
     let pool = activeParty.paid;
+    const todayStr = new Date().toISOString().slice(0, 10);
     const leftWithStatus = left.map((item) => {
       const covered = pool >= item.amount - 0.01;
+      const partial = !covered && pool > 0.01;
+      const days = covered || item.isOpening ? null : daysOld(item.date);
+      const overdue = !covered && !partial && !item.isOpening && !!item.dueDate && item.dueDate < todayStr;
+      const overdueDays = overdue ? daysOld(item.dueDate) : null;
       if (covered) pool -= item.amount;
       else pool = 0;
-      return { ...item, covered, days: covered || item.isOpening ? null : daysOld(item.date) };
+      return { ...item, covered, partial, overdue, overdueDays, days };
     });
 
     const maxLen = Math.max(leftWithStatus.length, activeParty.payments.length);
@@ -321,6 +327,9 @@ export default function PartyLedgerView() {
 
       for (const r of ledgerRows) {
         const invTitle = r.bill ? `${r.bill.invNo}` : '';
+        const dueLines = r.bill?.overdue && r.bill?.overdueDays > 0
+          ? [`Due: ${fmtDate(r.bill.dueDate)}`, `${r.bill.overdueDays}d overdue`]
+          : [];
         const itemLines = r.bill?.items?.length
           ? pdf.splitTextToSize(
             r.bill.items.map((it) => {
@@ -331,7 +340,7 @@ export default function PartyLedgerView() {
             82
           )
           : [];
-        const lineCount = (invTitle ? 1 : 0) + itemLines.length;
+        const lineCount = Math.max((invTitle ? 1 : 0) + itemLines.length, 1 + dueLines.length);
         const rowH = Math.max(6.5, lineCount * 3.8 + 2.5);
 
         if (y + rowH > pageH - 12) {
@@ -339,13 +348,20 @@ export default function PartyLedgerView() {
           y = drawTableHeader(12);
         }
 
-        const green = r.bill?.covered ? [220, 252, 231] : null;
-        drawGridRow(y, rowH, [green, green, green, null, null]);
+        const rowBg = r.bill?.covered ? [220, 252, 231] : r.bill?.partial ? [254, 249, 195] : r.bill?.overdue ? [254, 226, 226] : null;
+        drawGridRow(y, rowH, [rowBg, rowBg, rowBg, null, null]);
         pdf.setFont('helvetica', 'normal');
         pdf.setTextColor(15, 23, 42);
         if (r.bill) {
           if (r.bill.covered) pdf.setTextColor(22, 101, 52);
+          else if (r.bill.partial) pdf.setTextColor(133, 77, 14);
+          else if (r.bill.overdue) pdf.setTextColor(153, 27, 27);
           pdf.text(r.bill.isOpening ? '-' : fmtDate(r.bill.date), cols[0] + 1.5, y + 4.5);
+          if (dueLines.length) {
+            pdf.setFontSize(6.5);
+            pdf.text(dueLines, cols[0] + 1.5, y + 8.3);
+            pdf.setFontSize(8);
+          }
           pdf.setFont('helvetica', 'bold');
           pdf.text(invTitle, cols[1] + 1.5, y + 4.5);
           pdf.setFont('helvetica', 'normal');
@@ -426,12 +442,29 @@ export default function PartyLedgerView() {
                   </tr>
                 </thead>
                 <tbody>
-                  {ledgerRows.map((r, idx) => (
+                  {ledgerRows.map((r, idx) => {
+                    const billTint = r.bill?.covered
+                      ? { background: 'var(--success-light, #dcfce7)', color: 'var(--success, #166534)' }
+                      : r.bill?.partial
+                        ? { background: 'var(--warn-bg, #fef9c3)', color: 'var(--warn-text, #854d0e)' }
+                        : r.bill?.overdue
+                          ? { background: 'var(--danger-light, #fee2e2)', color: 'var(--danger, #991b1b)' }
+                          : {};
+                    return (
                     <tr key={idx}>
-                      <td style={{ border: '1px solid var(--border)', ...(r.bill?.covered ? { background: 'var(--success-light, #dcfce7)', color: 'var(--success, #166534)' } : {}) }}>
-                        {r.bill ? (r.bill.isOpening ? '-' : fmtDate(r.bill.date)) : ''}
+                      <td style={{ border: '1px solid var(--border)', ...billTint }}>
+                        {r.bill ? (
+                          <>
+                            <div>{r.bill.isOpening ? '-' : fmtDate(r.bill.date)}</div>
+                            {r.bill.overdue && r.bill.overdueDays > 0 && (
+                              <div style={{ fontSize: '0.7rem', marginTop: 2 }}>
+                                Due: {fmtDate(r.bill.dueDate)} ({r.bill.overdueDays}d overdue)
+                              </div>
+                            )}
+                          </>
+                        ) : ''}
                       </td>
-                      <td style={{ border: '1px solid var(--border)', ...(r.bill?.covered ? { background: 'var(--success-light, #dcfce7)', color: 'var(--success, #166534)' } : {}) }}>
+                      <td style={{ border: '1px solid var(--border)', ...billTint }}>
                         {r.bill ? (
                           <>
                             <strong>{r.bill.invNo}</strong>
@@ -448,13 +481,14 @@ export default function PartyLedgerView() {
                           </>
                         ) : ''}
                       </td>
-                      <td className="col-right" style={{ border: '1px solid var(--border)', ...(r.bill?.covered ? { background: 'var(--success-light, #dcfce7)', color: 'var(--success, #166534)' } : {}) }}>
+                      <td className="col-right" style={{ border: '1px solid var(--border)', ...billTint }}>
                         {r.bill ? formatCurrency(r.bill.amount) : ''}
                       </td>
                       <td style={{ border: '1px solid var(--border)' }}>{r.pay ? fmtDate(r.pay.date) : ''}</td>
                       <td className="col-right" style={{ border: '1px solid var(--border)' }}>{r.pay ? formatCurrency(r.pay.amount) : ''}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -467,16 +501,16 @@ export default function PartyLedgerView() {
   return (
     <div className="dashboard-container">
       <PageHeader
-        title="Party Ledger"
+        title="Ledger Book"
         subtitle="Click any party to view their detailed side-by-side ledger"
       />
 
       <div className="stats-grid" style={{ marginBottom: '1rem' }}>
         <div className="stat-card">
-          <div className="stat-icon stat-icon-purple"><BookOpen size={22} /></div>
+          <div className="stat-icon" style={{ background: 'rgba(220, 38, 38, 0.12)', color: 'var(--danger, #dc2626)' }}><BookOpen size={22} /></div>
           <div style={{ flex: 1 }}>
-            <p className="stat-label">Total Party Balance</p>
-            <h2 className="stat-value stat-value-purple">{formatCurrency(totalOutstanding)}</h2>
+            <p className="stat-label" style={{ color: 'var(--danger, #dc2626)' }}>Total Outstanding Balance</p>
+            <h2 className="stat-value" style={{ color: 'var(--danger, #dc2626)' }}>{formatCurrency(totalOutstanding)}</h2>
           </div>
         </div>
       </div>
@@ -497,7 +531,7 @@ export default function PartyLedgerView() {
           <p className="text-muted">No party balances found yet.</p>
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(300px, 1fr))', gap: '0.85rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))', gap: '0.85rem' }}>
           {filteredParties.map((p) => (
             <div key={p.name} className="glass-panel" style={{ padding: '1rem 1.15rem', cursor: 'pointer', border: '1px solid var(--border)' }}
               onClick={() => setSelectedParty(p.name)}>
@@ -507,18 +541,18 @@ export default function PartyLedgerView() {
                   {p.bills.length} invoice{p.bills.length === 1 ? '' : 's'}
                 </span>
               </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '0.5rem', paddingTop: '0.75rem' }}>
-                <div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '0.5rem', paddingTop: '0.75rem' }}>
+                <div style={{ minWidth: 0 }}>
                   <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>TOTAL</div>
-                  <strong style={{ fontSize: '0.88rem' }}>{formatCurrency(p.totalBilled)}</strong>
+                  <strong style={{ fontSize: '0.88rem', whiteSpace: 'nowrap' }}>{formatCurrency(p.totalBilled)}</strong>
                 </div>
-                <div style={{ borderLeft: '1px solid var(--border)', paddingLeft: '0.5rem' }}>
+                <div style={{ minWidth: 0, borderLeft: '1px solid var(--border)', paddingLeft: '0.5rem' }}>
                   <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>PAID</div>
-                  <strong style={{ fontSize: '0.88rem', color: 'var(--success, #16a34a)' }}>{formatCurrency(p.paid)}</strong>
+                  <strong style={{ fontSize: '0.88rem', color: 'var(--success, #16a34a)', whiteSpace: 'nowrap' }}>{formatCurrency(p.paid)}</strong>
                 </div>
-                <div style={{ borderLeft: '1px solid var(--border)', paddingLeft: '0.5rem' }}>
+                <div style={{ minWidth: 0, borderLeft: '1px solid var(--border)', paddingLeft: '0.5rem' }}>
                   <div style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>BALANCE</div>
-                  <strong style={{ fontSize: '0.88rem', color: p.balance > 0 ? 'var(--danger, #dc2626)' : 'var(--success, #16a34a)' }}>
+                  <strong style={{ fontSize: '0.88rem', color: p.balance > 0 ? 'var(--danger, #dc2626)' : 'var(--success, #16a34a)', whiteSpace: 'nowrap' }}>
                     {formatCurrency(p.balance)}
                   </strong>
                 </div>
