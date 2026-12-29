@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { BookOpen, ArrowLeft, Download, Camera, FileText } from 'lucide-react';
 import { getAllBills, getAllClients, getAllReceipts, getProfile } from '../store';
-import { formatCurrency, SALES_INVOICE_TYPES, isCancelledBill } from '../utils';
+import { formatCurrency, SALES_INVOICE_TYPES, isCancelledBill, belongsToProfile } from '../utils';
 import PageHeader from './PageHeader';
 import { toast } from './Toast';
 
@@ -60,7 +60,7 @@ export default function PartyLedgerView() {
     const linkedBillIds = new Set();
     for (const r of receipts) {
       if (!r) continue;
-      if (profile?.id && r.profileId && r.profileId !== profile.id) continue;
+      if (profile && !belongsToProfile(r, profile)) continue;
       const name = (r.clientName || r.partyName || r.client?.name || '').trim();
       if (!name) continue;
       const row = ensure(name);
@@ -72,6 +72,13 @@ export default function PartyLedgerView() {
         if (r.invoiceNumber) linkedBillIds.add(String(r.invoiceNumber));
         if (r.billNo) linkedBillIds.add(String(r.billNo));
         if (r.againstInvoice) linkedBillIds.add(String(r.againstInvoice));
+        if (Array.isArray(r.allocations)) {
+          for (const a of r.allocations) {
+            if (a?.billId) linkedBillIds.add(String(a.billId));
+            if (a?.invoiceId) linkedBillIds.add(String(a.invoiceId));
+            if (a?.invoiceNumber) linkedBillIds.add(String(a.invoiceNumber));
+          }
+        }
         row.payments.push({
           date: r.date || '',
           amount: amt,
@@ -83,7 +90,7 @@ export default function PartyLedgerView() {
     for (const b of bills) {
       if (!b || isCancelledBill(b)) continue;
       const bd = b.data || b;
-      if (profile?.id && b.profileId && b.profileId !== profile.id) continue;
+      if (profile && !belongsToProfile(b, profile)) continue;
       if (!SALES_INVOICE_TYPES.includes(bd.invoiceType || b.invoiceType || 'tax-invoice')) continue;
       const name = (bd.client?.name || b.client?.name || bd.clientName || b.clientName || '').trim();
       if (!name) continue;
@@ -188,35 +195,6 @@ export default function PartyLedgerView() {
     a.download = `${activeParty.name.replace(/[^a-z0-9]/gi, '_')}-ledger.csv`;
     a.click();
     URL.revokeObjectURL(url);
-  };
-
-  const handleAddPayment = async (e) => {
-    e.preventDefault();
-    if (!activeParty || !payForm.amount || Number(payForm.amount) <= 0) {
-      toast('Enter a valid payment amount.', 'error');
-      return;
-    }
-    setSavingPay(true);
-    try {
-      const receiptNumber = await reserveReceiptNo().catch(() => `REC-${Date.now()}`);
-      await saveReceipt({
-        id: `rec_${Date.now()}`,
-        receiptNumber,
-        clientName: activeParty.name,
-        amount: Number(payForm.amount),
-        date: payForm.date || new Date().toISOString().slice(0, 10),
-        mode: payForm.mode || 'Cash',
-        notes: payForm.note.trim(),
-        profileId: profile?.id,
-      });
-      setPayForm({ amount: '', date: new Date().toISOString().slice(0, 10), mode: 'Cash', note: '' });
-      toast(`Payment recorded for ${activeParty.name}`);
-      loadData();
-    } catch (err) {
-      toast(err?.message || 'Failed to save payment.', 'error');
-    } finally {
-      setSavingPay(false);
-    }
   };
 
   const filteredParties = useMemo(() => {
