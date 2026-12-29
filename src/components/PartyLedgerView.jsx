@@ -409,7 +409,7 @@ export default function PartyLedgerView() {
               <div style={{ flex: 1 }}><p className="stat-label">Total Payments Received</p><h3 className="stat-value" style={{ fontSize: '1.15rem', color: 'var(--success, #16a34a)' }}>{formatCurrency(activeParty.paid)}</h3></div>
             </div>
             <div className="stat-card">
-              <div style={{ flex: 1 }}><p className="stat-label">Total Outstanding Balance</p><h3 className="stat-value" style={{ fontSize: '1.15rem', color: 'var(--danger, #dc2626)' }}>{formatCurrency(activeParty.balance)}</h3></div>
+              <div style={{ flex: 1 }}><p className="stat-label" style={{ color: 'var(--danger, #dc2626)' }}>Total Outstanding Balance</p><h3 className="stat-value" style={{ fontSize: '1.15rem', color: 'var(--danger, #dc2626)' }}>{formatCurrency(activeParty.balance)}</h3></div>
             </div>
           </div>
 

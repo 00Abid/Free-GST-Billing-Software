@@ -1,0 +1,12 @@
+Features on custom-features (not in owner's origin/main yet)
+================================================================
+
+1. Party Ledger (Sales -> Party Ledger)
+
+2. AMOLED Black Theme (Settings -> Appearance & top-right gear menu)
+
+3. Minimize to System Tray Toggle (Settings -> Appearance)
+
+4. Custom GitHub Actions Windows EXE Build
+
+5. Dashboard Invoices "Choose a month..." Filter (Dashboard -> Invoices)
