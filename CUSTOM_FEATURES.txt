@@ -10,3 +10,7 @@ Features on custom-features (not in owner's origin/main yet)
 4. Custom GitHub Actions Windows EXE Build
 
 5. Dashboard Invoices "Choose a month..." Filter (Dashboard -> Invoices)
+
+6. Monthly Sales 
+
+7. Monthly Purchases    
