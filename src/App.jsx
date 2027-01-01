@@ -52,6 +52,8 @@ const InventoryView = lazy(() => import('./components/InventoryView'));
 const ReportsView = lazy(() => import('./components/ReportsView'));
 const ExpenseTracker = lazy(() => import('./components/ExpenseTracker'));
 const PartyLedgerView = lazy(() => import('./components/PartyLedgerView'));
+const MonthlySalesView = lazy(() => import('./components/MonthlySalesView'));
+const MonthlyPurchasesView = lazy(() => import('./components/MonthlyPurchasesView'));
 const RecurringInvoices = lazy(() => import('./components/RecurringInvoices'));
 const ReceiptVoucher = lazy(() => import('./components/ReceiptVoucher'));
 const CashBook = lazy(() => import('./components/CashBook'));
@@ -823,6 +825,8 @@ function App() {
     counter: { icon: Store, label: 'Counter' }, // v1.10.90 (#288 counter)
     clients: { icon: Users, label: 'Clients' },
     partyledger: { icon: BookOpen, label: 'Ledger Book' },
+    monthlysales: { icon: BarChart3, label: 'Monthly Sales' },
+    monthlypurchases: { icon: ShoppingCart, label: 'Monthly Purchases' },
     inventory: { icon: Package, label: 'Products' },
     expenses: { icon: Wallet, label: 'Expenses' },
     purchases: { icon: ShoppingCart, label: 'Purchases' },
@@ -1419,6 +1423,12 @@ function App() {
         )}
         {currentView === 'partyledger' && (
           <PartyLedgerView key={businessKey} />
+        )}
+        {currentView === 'monthlysales' && (
+          <MonthlySalesView key={businessKey} />
+        )}
+        {currentView === 'monthlypurchases' && (
+          <MonthlyPurchasesView key={businessKey} />
         )}
         {currentView === 'receipts' && (
           <ReceiptVoucher key={businessKey} />

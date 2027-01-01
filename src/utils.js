@@ -2310,6 +2310,8 @@ export const MENU_ITEMS = [
   { id: 'jobwork', label: 'Job work', module: 'jobWork', defaultOn: false, section: 'main', help: 'Material sent to a vendor for processing and what came back, with a ledger for each vendor; material clients give you for job work.' },
   // v1.10.88 - in Money & reports now (utils/menuGroups.js), before Cash & bank.
   { id: 'partyledger', label: 'Ledger Book', module: 'clients', section: 'main', help: 'Side-by-side bills, payments, and ageing days per party.' },
+  { id: 'monthlysales', label: 'Monthly Sales', module: 'reports', section: 'main', help: 'Month-by-month sales, GST, paid, and pending summary.' },
+  { id: 'monthlypurchases', label: 'Monthly Purchases', module: 'purchases', section: 'main', help: 'Month-by-month purchases, input GST, and pending supplier payments.' },
   { id: 'expenses', label: 'Expenses', module: 'expenses', section: 'main', help: 'Rent, salaries and other running costs.' },
   // v1.10.90 (#298) - off until wanted (utils/staffSalary.js).
   { id: 'staff', label: 'Staff & salary', module: 'staff', defaultOn: false, section: 'main', help: 'Your staff, their attendance each month, salary advances and the salary sheet. Salary paid goes into Expenses.' },
