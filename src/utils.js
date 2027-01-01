@@ -1548,8 +1548,9 @@ export const getUpcomingFilings = (today = new Date()) => {
   };
   // From LAST month: its returns fall due this month (GSTR-3B for September
   // is due 20 October) and are the most urgent ones. Starting at this month
-  // left them out of the list entirely.
-  for (let i = -1; i < 3; i++) {
+  // left them out of the list entirely. And from the month BEFORE it in May:
+  // the January-March TCS and TDS returns are due on 15 and 31 May.
+  for (let i = -2; i < 3; i++) {
     const nextMonth = new Date(t.getFullYear(), t.getMonth() + i, 1);
     const m = nextMonth.getMonth();
     const y = nextMonth.getFullYear();
@@ -1912,7 +1913,7 @@ export const findSameBusiness = (list, p, loaded = null) => {
 // its name. And anything we cannot attribute at all is SHOWN, never hidden —
 // if in doubt the user sees their invoice.
 const normaliseGstin = (v) => String(v || '').trim().toUpperCase();
-const normaliseName = (v) => String(v || '').trim().toLowerCase();
+const normaliseName = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' '); // v1.10.90 - spaces as businessKeyOf
 
 // v1.10.65 (#58 item 3) — expenses, purchase bills and recurring templates
 // have no `data.profile` block: invoices snapshot the seller onto themselves,
@@ -1947,6 +1948,30 @@ export const isUnassignedToBusiness = (record) => {
  * Returns TRUE when it cannot be determined, so an un-attributable record is
  * always visible rather than silently lost.
  */
+const wasCalled = (list, value, norm) => Array.isArray(list) && list.some((x) => norm(x) === value);
+
+// v1.10.91 (#328) - reported: "business name change karne ke bad sara data
+// delete ho ja raha hai". Records keep the details they were made under (an
+// issued invoice prints the old name), so a business saved under a corrected
+// name or GSTIN remembers the old ones and belongsToProfile still counts those
+// records as its own. A correction keeps the name or the GSTIN (no GSTIN on
+// either side counts as the same); both new is another business typed over
+// this one, which gets nothing. The server drops a former detail that another
+// saved business uses now.
+export const withFormerDetails = (next, prev) => {
+  const same = (a, b) => String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase();
+  if (!next || !prev || !businessKeyOf(prev) || !businessKeyOf(next) || businessKeyOf(prev) === businessKeyOf(next)
+    || !(same(next.businessName, prev.businessName) || same(next.gstin, prev.gstin))) return next;
+  const add = (list, old, now) => {
+    const all = [...(Array.isArray(list) ? list : []), old].map((x) => String(x || '').trim()).filter((x) => x && !same(x, now));
+    return [...new Map(all.map((x) => [x.toLowerCase(), x])).values()].slice(-20);
+  };
+  const formerNames = add(prev.formerNames, prev.businessName, next.businessName);
+  const formerGstins = add(prev.formerGstins, prev.gstin, next.gstin).map(normaliseGstin);
+  const { formerNames: _n, formerGstins: _g, ...rest } = next;
+  return { ...rest, ...(formerNames.length ? { formerNames } : {}), ...(formerGstins.length ? { formerGstins } : {}) };
+};
+
 export const belongsToProfile = (record, profile) => {
   if (!profile) return true;                     // no active business — show everything
   const seller = getRecordSeller(record);
@@ -1954,11 +1979,25 @@ export const belongsToProfile = (record, profile) => {
   const activeName = normaliseName(profile.businessName);
 
   // Prefer GSTIN: unique per taxpayer, and unaffected by renames.
-  if (seller.gstin && activeGstin) return seller.gstin === activeGstin;
-  // Fall back to the business name when either side has no GSTIN.
-  if (seller.name && activeName) return seller.name === activeName;
+  // v1.10.91 (#328) - or one it was saved under before (a corrected GSTIN).
+  if (seller.gstin && activeGstin) return seller.gstin === activeGstin || wasCalled(profile.formerGstins, seller.gstin, normaliseGstin);
+  // Fall back to the business name when either side has no GSTIN - or a
+  // name it had before: renaming hid every older record (#328).
+  if (seller.name && activeName) return seller.name === activeName || wasCalled(profile.formerNames, seller.name, normaliseName);
   // Not attributable — show it.
   return true;
+};
+
+// v1.10.91 (#328) - true only when the record names a GSTIN or name this
+// business had BEFORE. Unlike belongsToProfile it never says yes to a record
+// it cannot compare: the server uses it to pick a business's closed books and
+// a recurring template's business, where a wrong yes loosens a lock.
+export const wasFormerly = (record, company) => {
+  if (!company) return false;
+  const seller = getRecordSeller(record);
+  if (seller.gstin && wasCalled(company.formerGstins, seller.gstin, normaliseGstin)) return true;
+  if (seller.gstin && normaliseGstin(company.gstin)) return false; // GSTINs decide, as in belongsToProfile
+  return !!seller.name && wasCalled(company.formerNames, seller.name, normaliseName);
 };
 
 export const getFinancialYearStart = (date = new Date()) => (
@@ -2977,7 +3016,7 @@ export const prefixClashWarning = (prefix) => {
 };
 export const ownPrefixProblem = (prefix, { shared, seriesMap, businessKey, customPrefixes } = {}) => {
   const p = String(prefix || '').trim().toUpperCase();
-  if (!p) return 'A business with its own numbering needs its own prefix, such as its initials.';
+  if (!p) return 'A business with its own numbering needs its own prefix, such as its initials: type it in "Prefix for this business".';
   const keptFromBefore = NEW_TYPE_PREFIXES.includes(p) && savedOwnPrefix(seriesMap, businessKey) === p;
   if (DOC_TYPE_PREFIXES.includes(p) && !keptFromBefore) return `${p} is used for every business by default. Choose another prefix.`;
   if (p === String(shared?.brandPrefix || '').trim().toUpperCase()) return `${p} is the shared numbering's prefix. Choose another.`;

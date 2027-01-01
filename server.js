@@ -1,5 +1,7 @@
 import express from 'express';
 import { installPriceUpdates } from './src/utils/productUpdates.js';
+import { planSeparation, waitsForSeparation } from './src/utils/separateBooks.js';
+import { planOwnSeries } from './src/utils/autoSeries.js';
 // v1.10.0 — `cors` package no longer imported. The CORS-lockdown
 // middleware below is intentionally custom + strict (localhost only)
 // where `cors()` echoed `*` for every origin.
@@ -20,7 +22,7 @@ import { validateTransfer, cleanTransfer } from './src/utils/transfers.js';
 import { validateStaff, cleanStaff, validateAttendance, cleanAttendance } from './src/utils/staffSalary.js';
 import { validateJob, cleanJob, validateMaterial, cleanMaterial } from './src/utils/jobWork.js';
 import { validatePurchasePayments, validateSupplierOpening } from './src/utils/purchasePayments.js';
-import { templateTotals, templateItems, GST_SPLIT_EXACT, clientYearToDate, nextCounterValue, startFor, numberSeriesFor, counterKeyFor, formatDocNumber, businessKeyOf, copyOfBusiness, getFinancialYearLabel, INVOICE_TYPES, withNewActSections, paymentStatusFor, amountDue } from './src/utils.js';
+import { templateTotals, templateItems, GST_SPLIT_EXACT, clientYearToDate, nextCounterValue, startFor, numberSeriesFor, counterKeyFor, formatDocNumber, businessKeyOf, copyOfBusiness, getFinancialYearLabel, INVOICE_TYPES, withNewActSections, paymentStatusFor, amountDue, belongsToProfile, wasFormerly, appliedStock, stockDelta, stockEffect, getRecordSeller } from './src/utils.js';
 import { resolveAppHome, HOME_ENV } from './src/utils/appHome.js';
 import { makeDir, makeDirAsync } from './src/utils/makeDir.js';
 import { lockProblem, bookedOn, isLockDate } from './src/utils/periodLock.js';
@@ -50,7 +52,7 @@ import { unsafeReason, UNSAFE_TEXT } from './src/utils/safeFolder.js';
 import { folderPickerCommands, pickedFolder } from './src/utils/pickFolder.js';
 import { pickCompany, companyFileName, companySafeName } from './src/utils/companyBackup.js';
 // v1.10.90 (#288) - Staff logins: what each staff member's ticks allow.
-import { can, canAny, changeNeeds, mayChange, billEdited, receiptEdited, staffPaidFields, mayWritePref, productEdited, clientBalanceEdited, keepBalances, sameDetails, cleanTicks, cleanStaffName, NO_ACCESS } from './src/utils/staffAccess.js';
+import { can, canAny, changeNeeds, mayChange, billEdited, receiptEdited, staffPaidFields, mayWritePref, productEdited, makeStockAllowance, stockFigureAllowed, clientBalanceEdited, keepBalances, sameDetails, cleanTicks, cleanStaffName, NO_ACCESS } from './src/utils/staffAccess.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // v1.10.84 - data/, Saved Invoices/ and Trash/ live in APP_HOME: the folder
@@ -343,33 +345,85 @@ const ERRORS_LOG = path.join(DATA_DIR, 'errors.log');
 // able to hand-edit JSON files in data/*; prior code never noticed
 // external edits until a POST/DELETE happened to invalidate. Now: any
 // cached entry older than 5 seconds is treated as stale and re-read.
+// v1.10.91 (#332) - "stuck at starting screen": every list older than 5 s was
+// read again file by file, with the server answering nobody meanwhile (5,000
+// invoices: about 6 s on a fast PC, each time the bell or a screen asked).
+// Now a big list (over 300 files) stays while its folder is unchanged (the
+// folder's own time: the app saves by writing a new file and renaming it), for
+// 60 s at most so a file edited by hand still shows up; a small one is read
+// again after 5 s as before. The app's own saves clear it at once.
 const dirCache = {};
+const dirGen = {}; // bumped by every clear: a read begun before it is not kept
 const DIR_CACHE_TTL_MS = 5000;
-function invalidateCache(dir) { delete dirCache[dir]; }
+const DIR_CACHE_MAX_MS = 60000;
+const BIG_LIST = 300;
+function invalidateCache(dir) { delete dirCache[dir]; dirGen[dir] = (dirGen[dir] || 0) + 1; }
+const dirStamp = (dirPath) => { try { return fs.statSync(dirPath).mtimeMs; } catch { return -1; } };
 
-// Helper: read all JSON files from a directory (cached, 5s TTL)
+// One saved record from its text, or null (named once in errors.log).
+function recordFrom(dir, f, text) {
+  try {
+    // A file saved by Notepad / PowerShell 5.1 starts with a byte-order
+    // mark, which JSON.parse refuses: it is not damage, so read past it.
+    const v = JSON.parse(text.replace(/^\uFEFF/, ''));
+    // v1.10.83 - "null", a number or a list is as damaged as a broken file:
+    // the screens expect an object and crashed on anything else.
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+  } catch { /* reported below */ }
+  reportDamagedFile(dir, f);
+  return null;
+}
+
+// Helper: read all JSON files from a directory (cached, see above)
 function readAllFromDir(dir) {
   const entry = dirCache[dir];
-  if (entry && (Date.now() - entry.at) < DIR_CACHE_TTL_MS) return entry.value;
   const dirPath = path.join(DATA_DIR, dir);
+  if (entry) {
+    const age = Date.now() - entry.at;
+    if (age < DIR_CACHE_TTL_MS || (entry.value.length > BIG_LIST && age < DIR_CACHE_MAX_MS && dirStamp(dirPath) === entry.stamp)) return entry.value;
+  }
   if (!fs.existsSync(dirPath)) return [];
+  const stamp = dirStamp(dirPath); // before reading: a change meanwhile reads again
   const results = fs.readdirSync(dirPath)
     .filter(f => f.endsWith('.json'))
     .map(f => {
-      try {
-        // A file saved by Notepad / PowerShell 5.1 starts with a byte-order
-        // mark, which JSON.parse refuses: it is not damage, so read past it.
-        const v = JSON.parse(fs.readFileSync(path.join(dirPath, f), 'utf-8').replace(/^\uFEFF/, ''));
-        // v1.10.83 - "null", a number or a list is as damaged as a broken file:
-        // the screens expect an object and crashed on anything else.
-        if (v && typeof v === 'object' && !Array.isArray(v)) return v;
-      } catch { /* reported below */ }
-      reportDamagedFile(dir, f);
-      return null;
+      let text;
+      try { text = fs.readFileSync(path.join(dirPath, f), 'utf-8'); } catch { text = ''; }
+      return recordFrom(dir, f, text);
     })
     .filter(Boolean);
-  dirCache[dir] = { at: Date.now(), value: results };
+  dirCache[dir] = { at: Date.now(), stamp, value: results };
   return results;
+}
+
+// v1.10.91 (#332) - right after start, the big lists are read in the
+// background, many files at a time, without stopping the server answering,
+// so the first screen finds them ready. A list asked for meanwhile waits for
+// its read instead of starting a second one that would stop the server.
+const warming = {}; // folder -> its read in progress (one at a time per folder)
+const warmDir = (dir) => (warming[dir] ||= readDirAhead(dir).catch((err) => console.warn(`[start] could not read ${dir} ahead:`, err.message))
+  .finally(() => { delete warming[dir]; }));
+async function readDirAhead(dir) {
+  const dirPath = path.join(DATA_DIR, dir);
+  const gen = dirGen[dir] || 0;
+  const stamp = dirStamp(dirPath);
+  const at = Date.now();
+  let names;
+  try { names = (await fs.promises.readdir(dirPath)).filter(f => f.endsWith('.json')); } catch { return; }
+  const out = new Array(names.length).fill(null);
+  let next = 0;
+  await Promise.all(Array.from({ length: 16 }, async () => {
+    while (next < names.length) {
+      const k = next++;
+      let text;
+      try { text = await fs.promises.readFile(path.join(dirPath, names[k]), 'utf-8'); } catch { continue; } // gone meanwhile
+      out[k] = recordFrom(dir, names[k], text);
+    }
+  }));
+  if ((dirGen[dir] || 0) === gen && !dirCache[dir]) dirCache[dir] = { at, stamp, value: out.filter(Boolean) };
+}
+async function warmLists() {
+  for (const dir of ['bills', 'products', 'clients', 'receipts', 'purchases', 'expenses']) await warmDir(dir);
 }
 
 // v1.10.83 - one damaged file (power cut mid-save, a disk error, a hand
@@ -405,16 +459,45 @@ const pictures = pictureShelf(DATA_DIR);
 // are moved out once, file by file. The lists that carry pictures wait for it;
 // everything else answers at once.
 let picturesMoved = Promise.resolve();
-function movePicturesNow() {
+// v1.10.91 (#332) - the look through every saved record ran at EVERY start
+// (and the invoice list waited for it), though new records never hold a
+// picture (writeJSON takes them out). Once a folder has been looked through,
+// this file says so; a restore looks again.
+const PICTURES_DONE = '.pictures-moved';
+const picturesDone = (root) => fs.existsSync(path.join(root, PICTURES_DONE));
+const markPicturesDone = (root) => { try { fs.writeFileSync(path.join(root, PICTURES_DONE), new Date().toISOString()); } catch { /* looked through again next start */ } };
+function movePicturesNow({ always = true } = {}) {
+  if (!always && picturesDone(DATA_DIR)) return picturesMoved;
   picturesMoved = picturesMoved.then(() => movePicturesOut(DATA_DIR, (m) => console.warn(`[pictures] ${m}`)))
-    .then((n) => { if (n) console.log(`[pictures] ${n} saved records now keep their pictures once, in data/pictures`); })
-    .catch((err) => console.warn('[pictures] could not move the pictures:', err.message))
-    .finally(() => { for (const dir of DIRS) invalidateCache(dir); });
+    .then((n) => {
+      markPicturesDone(DATA_DIR);
+      if (!n) return; // nothing rewritten: the lists read meanwhile are still right
+      console.log(`[pictures] ${n} saved records now keep their pictures once, in data/pictures`);
+      for (const dir of DIRS) invalidateCache(dir);
+    })
+    .catch((err) => { console.warn('[pictures] could not move the pictures:', err.message); for (const dir of DIRS) invalidateCache(dir); });
   return picturesMoved;
 }
-movePicturesNow();
+movePicturesNow({ always: false });
 app.use(async (req, res, next) => {
   if (/^\/api\/(bills|recurring|trash|export)/i.test(req.path)) await picturesMoved;
+  next();
+});
+// v1.10.90 (#326) - while the books are being separated per business (once,
+// at start, and after a business is added, books imported or a backup
+// restored: separateBooksNow below), the lists it changes wait for it.
+let booksSeparated = Promise.resolve();
+// v1.10.91 (#332) - a list being read ahead at start: wait for that read.
+app.use(async (req, res, next) => {
+  const m = req.method === 'GET' && /^\/api\/([a-z-]+)/i.exec(req.path);
+  if (m && warming[m[1]]) await warming[m[1]];
+  next();
+});
+app.use(async (req, res, next) => {
+  if (waitsForSeparation(req.method, req.path)) await booksSeparated; // review: no change slips in mid-run
+  if (req.method === 'POST' && /^\/api\/(profiles|import|backups\/[^/]+\/restore)$/i.test(req.path)) {
+    res.on('finish', () => { if (res.statusCode < 300) separateBooksNow(req.path); });
+  }
   next();
 });
 function writeJSON(filePath, data) {
@@ -438,7 +521,8 @@ function deleteFile(filePath) {
 // v1.10.86 (review of PR #215) - whatever goes wrong here, the app still starts;
 // only "Import product updates" is then unavailable.
 try {
-  installPriceUpdates(app, { DATA_DIR, writeJSON, invalidateCache });
+  // v1.10.90 - only the open business's products (ownsRecord, below).
+  installPriceUpdates(app, { DATA_DIR, writeJSON, invalidateCache, owns: (p) => ownsRecord(p) });
 } catch (err) {
   console.warn(`[product updates] not available: ${err.message}`);
   app.post('/api/products/price-update', (req, res) => res.status(503).json({ error: `Import product updates is not available: ${err.message}` }));
@@ -460,12 +544,50 @@ const HISTORY_DIR = path.join(DATA_DIR, 'edit-history');
 const DATED_ROUTE = /^\/api\/(bills|expenses|receipts|purchases|debit-notes|cash-book|stock-adjustments|transfers|job-work|client-material)(?:\/([^/]+))?$/i;
 const TRASH_RESTORE_ROUTE = /^\/api\/trash\/([^/]+)\/restore$/i;
 // The path as Express matches it: any case, %-decoded, no doubled or trailing slash.
-const routePath = (req) => {
-  try { return decodeURIComponent(String(req.path || '')).replace(/\/+/g, '/').replace(/(.)\/$/, '$1'); } catch { return ''; }
+// Matched as Express matches its routes: on the path as sent, with only the
+// id decoded (security review: decoding first made INV%2F2026-27%2F0001
+// three parts, so these checks missed an invoice the route still reached).
+const routePath = (req) => String(req.path || '').replace(/\/+/g, '/').replace(/(.)\/$/, '$1');
+const idPart = (s) => { try { return decodeURIComponent(s); } catch { return ''; } };
+// v1.10.90 (#326) - each business closes its own books: { upTo, by: { [key]:
+// { upTo, at } } }. A lock from before (upTo alone) holds for every business
+// until one sets its own (closing or opening), when the others keep it as theirs.
+const recordBusinessKey = (r) => {
+  const s = getRecordSeller(r);
+  const key = businessKeyOf({ gstin: s.gstin, businessName: s.name });
+  const companies = key ? allCompanies() : [];
+  if (!key || companies.some((c) => businessKeyOf(c) === key)) return key;
+  // v1.10.91 (#328) - made under a name or GSTIN its business had before.
+  const owner = companies.find((c) => wasFormerly(r, c));
+  return owner ? businessKeyOf(owner) : key;
 };
-const lockedUpTo = () => {
+// (security review) A record naming no saved business fails closed: the
+// latest lock of any business, never none.
+const lockedUpTo = (key = businessKeyOf(readJSON(PROFILE_PATH, null))) => {
   const v = readJSON(path.join(DATA_DIR, 'meta.json'), {})[PERIOD_LOCK_KEY];
-  return isLockDate(v?.upTo) ? v.upTo : '';
+  const by = v?.by && typeof v.by === 'object' ? v.by : {};
+  const known = !key || !Object.keys(by).length || allCompanies().some((c) => businessKeyOf(c) === key);
+  const own = !known ? [v?.upTo, ...Object.values(by).map((x) => x?.upTo)].filter(isLockDate).sort().pop()
+    : key && Object.hasOwn(by, key) ? by[key]?.upTo : v?.upTo;
+  return isLockDate(own) ? own : '';
+};
+// A business whose GSTIN or name is corrected keeps its closed books (only
+// ever raises the new key's lock).
+const carryLock = (fromKey, toKey) => {
+  if (!fromKey || !toKey || fromKey === toKey) return;
+  const meta = readJSON(META_PATH, {});
+  const lock = meta[PERIOD_LOCK_KEY];
+  const had = lock?.by && Object.hasOwn(lock.by, fromKey) ? lock.by[fromKey] : null;
+  if (!isLockDate(had?.upTo) || (lock.by[toKey]?.upTo || '') >= had.upTo) return;
+  writeJSON(META_PATH, { ...meta, [PERIOD_LOCK_KEY]: { ...lock, by: { ...lock.by, [toKey]: had } } });
+};
+// The later lock of the business(es) a save touches (a record moved from one
+// business to another is checked against both); no business named: the open one.
+// A new record lands in the open business whatever it names (security review).
+const lockFor = (before, after) => {
+  const keys = [...new Set([before, after].filter(Boolean).map(recordBusinessKey))];
+  if (!before || !keys.length) keys.push('');
+  return keys.map((k) => (k ? lockedUpTo(k) : lockedUpTo())).sort().pop() || '';
 };
 const recordTotal = (kind, r) => {
   if (!r) return null;
@@ -492,6 +614,34 @@ const writeHistory = (entry) => {
     fs.appendFileSync(path.join(HISTORY_DIR, `${entry.at.slice(0, 7)}.jsonl`), JSON.stringify(entry) + '\n');
   } catch (err) { console.warn('[history] could not write:', err.message); }
 };
+// v1.10.90 (#326, audit) - a save over, or a delete of, another business's
+// record is refused (the lists show only the open business's: mineOnly).
+const OWNED_ROUTE = /^\/api\/(bills|expenses|receipts|purchases|purchase-orders|debit-notes|recurring|productions|templates|cash-book|transfers|bank-statements|job-work|client-material|staff|attendance)(?:\/([^/]+))?$/i;
+app.use((req, res, next) => {
+  if ((req.method !== 'POST' && req.method !== 'DELETE') || !separateBooks()) return next();
+  const open = openBusiness();
+  // (security review) The Trash: only the open business's invoices.
+  const t = /^\/api\/trash\/([^/]+)(?:\/restore)?$/i.exec(routePath(req));
+  if (t) {
+    const trashed = readJSON(path.join(BILL_TRASH_DIR, safeFileName(idPart(t[1])) + '.json'), null);
+    return trashed && !belongsToProfile(trashed, open) ? notYours(res) : next();
+  }
+  const m = OWNED_ROUTE.exec(routePath(req));
+  if (!m || (req.method === 'POST' && m[2])) return next();
+  // A save naming another business is refused, new ones too (security review).
+  if (req.method === 'POST' && req.body && typeof req.body === 'object' && (!belongsToProfile(req.body, open)
+    || (hasOwner(req.body) && !belongsToProfile({ ownerGstin: req.body.ownerGstin, ownerName: req.body.ownerName }, open))
+    || (m[1].toLowerCase() === 'recurring' && !templateIsMine(req.body, open)))) return notYours(res);
+  // A new invoice whose number is taken gets the usual 409 (the app then
+  // takes the next number), whichever business has it.
+  if (req.method === 'POST' && m[1].toLowerCase() === 'bills' && !req.query.overwrite) return next();
+  const id = req.method === 'DELETE' ? idPart(m[2]) : String(req.body?.id || '');
+  const onFile = id ? readJSON(path.join(DATA_DIR, m[1].toLowerCase(), safeFileName(id) + '.json'), null) : null;
+  if (onFile && !belongsToProfile(onFile, open)) return notYours(res);
+  if (onFile && m[1].toLowerCase() === 'recurring' && !templateIsMine(onFile, open)) return notYours(res);
+  return next();
+});
+
 app.use((req, res, next) => {
   if (req.method !== 'POST' && req.method !== 'DELETE') return next();
   const p = routePath(req);
@@ -500,14 +650,14 @@ app.use((req, res, next) => {
   if (!m) return next();
   const kind = m[1].toLowerCase();
   if (req.method === 'POST' && m[2] && !restore) return next(); // no such save route
-  const id = req.method === 'DELETE' || restore ? m[2] : String(req.body?.id || ''); // p is decoded already
+  const id = req.method === 'DELETE' || restore ? idPart(m[2]) : String(req.body?.id || '');
   const dir = path.join(DATA_DIR, kind);
   const onFile = id ? readJSON(path.join(dir, safeFileName(id) + '.json'), null) : null;
   const before = restore ? null : onFile;
   const after = req.method === 'DELETE' ? null
     : restore ? readJSON(path.join(BILL_TRASH_DIR, safeFileName(id) + '.json'), null)
       : req.body;
-  const upTo = lockedUpTo();
+  const upTo = lockFor(before, after);
   const problem = lockProblem(kind, before, after, upTo);
   // 423 Locked, never 409: a 409 means 'this number is taken' to the screens,
   // which then try the next number (a back-dated invoice burned 1000 numbers).
@@ -521,6 +671,7 @@ app.use((req, res, next) => {
       id: String(id).slice(0, 120),
       number: recordNumber(kind, after || before),
       date: bookedOn(kind, after || before),
+      business: recordBusinessKey(after || before) || businessKeyOf(readJSON(PROFILE_PATH, null)), // v1.10.90 (#326)
       ...(before ? { totalBefore: recordTotal(kind, before), dateBefore: bookedOn(kind, before) } : {}),
       ...(after ? { total: recordTotal(kind, after) } : {}),
       from: req.socket.encrypted ? 'phone' : 'pc',
@@ -538,10 +689,24 @@ app.post('/api/period-lock', (req, res) => {
   const appLock = currentLock();
   if (appLock && !checkPin(res, appLock, req.body?.pin)) return undefined;
   const meta = readJSON(path.join(DATA_DIR, 'meta.json'), {});
-  if (upTo) meta[PERIOD_LOCK_KEY] = { upTo, at: new Date().toISOString() };
-  else delete meta[PERIOD_LOCK_KEY];
+  const at = new Date().toISOString();
+  const open = businessKeyOf(readJSON(PROFILE_PATH, null));
+  const was = meta[PERIOD_LOCK_KEY] || {};
+  if (!open || allCompanies().length < 2) {
+    // (security review) Its own entry from when there were two counts first.
+    const by = was.by && open ? { by: { ...was.by, [open]: { upTo, at } } } : {};
+    if (upTo) meta[PERIOD_LOCK_KEY] = { ...was, upTo, at, ...by };
+    else meta[PERIOD_LOCK_KEY] = { ...was, upTo: '', ...by };
+  } else {
+    // The others keep a lock from before as their own; then only `by` counts.
+    const by = { ...(was.by || {}) };
+    if (isLockDate(was.upTo)) for (const c of allCompanies()) { const k = businessKeyOf(c); if (k && !Object.hasOwn(by, k)) by[k] = { upTo: was.upTo, at: was.at || at }; }
+    by[open] = { upTo, at };
+    meta[PERIOD_LOCK_KEY] = { upTo: '', by };
+  }
+  if (!meta[PERIOD_LOCK_KEY].upTo && !Object.keys(meta[PERIOD_LOCK_KEY].by || {}).length) delete meta[PERIOD_LOCK_KEY];
   writeJSON(path.join(DATA_DIR, 'meta.json'), meta);
-  writeHistory({ at: new Date().toISOString(), kind: 'books', action: upTo ? 'closed' : 'opened', id: '', number: '', date: upTo, from: req.socket.encrypted ? 'phone' : 'pc' });
+  writeHistory({ at: new Date().toISOString(), kind: 'books', action: upTo ? 'closed' : 'opened', id: '', number: '', date: upTo, business: open, from: req.socket.encrypted ? 'phone' : 'pc' });
   res.json({ ok: true, upTo });
 });
 
@@ -549,6 +714,9 @@ app.post('/api/period-lock', (req, res) => {
 // months before until enough are found).
 app.get('/api/edit-history', (req, res) => {
   const limit = Math.min(1000, Math.max(1, parseInt(req.query.limit, 10) || 200));
+  // v1.10.90 (#326) - the open business's edits (and those from before, which name none).
+  const open = separateBooks() ? businessKeyOf(openBusiness()) : '';
+  const mine = (entry) => !open || !entry.business || entry.business === open;
   let files = [];
   try { files = fs.readdirSync(HISTORY_DIR).filter((f) => /^\d{4}-\d{2}\.jsonl$/.test(f)).sort().reverse(); } catch { /* none yet */ }
   const out = [];
@@ -556,7 +724,7 @@ app.get('/api/edit-history', (req, res) => {
     let lines = [];
     try { lines = readHistoryTail(path.join(HISTORY_DIR, f)).split('\n').filter(Boolean); } catch { continue; }
     for (let i = lines.length - 1; i >= 0 && out.length < limit; i--) {
-      try { out.push(JSON.parse(lines[i])); } catch { /* a torn line */ }
+      try { const entry = JSON.parse(lines[i]); if (mine(entry)) out.push(entry); } catch { /* a torn line */ }
     }
     if (out.length >= limit) break;
   }
@@ -569,7 +737,7 @@ app.get('/api/edit-history', (req, res) => {
 // ERR-122 - sent one invoice at a time: a list in one string stops at about
 // 500 MB, however few invoices make it up.
 app.get('/api/bills', (req, res) => {
-  const bills = readAllFromDir('bills');
+  const bills = mineOnly(readAllFromDir('bills'));
   bills.sort((a, b) => new Date(b.invoiceDate) - new Date(a.invoiceDate));
   res.type('application/json');
   res.write('[');
@@ -643,12 +811,20 @@ app.post('/api/bills', (req, res) => {
   if (limited && (!before || billEdited(before, pullPictures(bill, () => {}), (p) => creditMovedTo(p, before, bill)))) {
     return staffRefuse(res, "Your login can't edit or cancel saved invoices.");
   }
+  // v1.10.90 (security review) - a login that moves stock only by selling may
+  // send the stock an invoice moves only as the app works it out from its lines
+  // (stockEffect), none, what it already moved, or what its delete put back: the
+  // product saves that follow are allowed by this figure (allowStock below).
+  if (req.staff && !mayMoveStockFreely(req.staff) && !stockFigureOk(bill, before, req.staff)) {
+    return staffRefuse(res, "Your login can't change how much stock an invoice moves.");
+  }
   const sent = typeof bill.createdAt === 'string' && !isNaN(Date.parse(bill.createdAt)) ? bill.createdAt : undefined;
   const createdAt = before?.createdAt || (existed ? sent : sent || new Date().toISOString());
   const { madeBy: _sentBy, ...rest } = bill;
   const madeBy = madeByFor(req, before, bill);
   const paid = limited ? staffPaidFields(before, bill, paymentStatusFor) : {};
   writeJSON(filePath, { ...rest, ...paid, createdAt, ...(madeBy ? { madeBy } : {}) });
+  allowStock(req.staff, stockDelta(appliedStock(before), appliedStock(readJSON(filePath, null))));
   res.json({ success: true });
 });
 
@@ -703,6 +879,7 @@ app.delete('/api/bills/:id', (req, res) => {
       });
     }
   }
+  allowStock(req.staff, stockDelta(appliedStock(readJSON(filePath, null)), {}));
   if (req.query.permanent === '1') {
     try { fs.unlinkSync(filePath); } catch { /* ignore */ }
     invalidateCache('bills');
@@ -734,6 +911,10 @@ const DEFAULT_PROFILE = {
   logo: '', signature: '', upiId: '', googleClientId: '', googleDriveFolder: 'GST Billing Invoices',
 };
 
+// v1.10.91 (#332) - the page asks "are you there?" with HEAD every 5 s. Express
+// answers a HEAD with the GET handler, which read and encoded the whole profile
+// (pictures included) only to throw it away.
+app.head('/api/profile', (req, res) => res.status(200).end());
 app.get('/api/profile', (req, res) => {
   res.json(readJSON(PROFILE_PATH, DEFAULT_PROFILE));
 });
@@ -743,23 +924,161 @@ app.post('/api/profile', (req, res) => {
   // another saved business (its details come back unchanged).
   if (req.staff && !can(req.staff, 'settings') && !sameDetails(req.body, readJSON(PROFILE_PATH, null))
     && !readAllFromDir('profiles').some((p) => sameDetails(p, req.body))) return staffRefuse(res, "Your login can't change the business details.");
-  writeJSON(PROFILE_PATH, req.body);
+  // v1.10.91 (#328) - former names: only this business's own (see keepOwnFormers).
+  // Details of another saved business are a switch to it, never a correction
+  // of this one (security review: that gave it the other's invoices).
+  const list = readAllFromDir('profiles');
+  const was = readJSON(PROFILE_PATH, null);
+  const target = copyOfBusiness(list, req.body);
+  const wasEntry = copyOfBusiness(list, was) || (was?.id ? list.find((p) => p.id === was.id) : null);
+  // A rename says so: Settings sends the old name or GSTIN as a former one. A
+  // new business typed in after "Add another business" never does, so it can't
+  // take a name the open one had before (security review).
+  const declares = !!was && (arr(req.body?.formerNames).some((x) => low(x) && low(x) === low(was.businessName))
+    || arr(req.body?.formerGstins).some((x) => low(x) && low(x) === low(was.gstin)));
+  const sameOne = (businessKeyOf(was) === businessKeyOf(req.body) || (isCorrection(was, req.body) && declares)) && (!target || target.id === wasEntry?.id);
+  if (!target) {
+    const owner = formerOwner(req.body, (c) => sameOne && (businessKeyOf(c) === businessKeyOf(was) || (wasEntry && c.id === wasEntry.id)));
+    if (owner) return refuseFormer(res, owner, req.body);
+  }
+  const body = keepOwnFormers(req.body, [...(sameOne ? [was, wasEntry] : []), target]);
+  // Renamed: its closed books stay closed (with no entry in Your businesses
+  // nothing else carries the lock - security review). Decided from what is on
+  // file, not from what the request declares: the same name or GSTIN as the
+  // open business, and not another saved business (a GSTIN added keeps the
+  // name and declares nothing). carryLock only ever raises a lock.
+  const keeps = !!was && ((!!low(was.businessName) && low(was.businessName) === low(req.body?.businessName))
+    || (!!low(was.gstin) && low(was.gstin) === low(req.body?.gstin)));
+  if (sameOne || (keeps && (!target || target.id === wasEntry?.id))) carryLock(businessKeyOf(was), businessKeyOf(body));
+  writeJSON(PROFILE_PATH, body);
   // v1.10.89 (#151) - its copy in Your businesses too, so a switch away and
   // back, and a saved invoice opened again, have the bank accounts, logo and
   // address saved here. A hidden business's copy changes only with its key.
-  const copy = copyOfBusiness(readAllFromDir('profiles'), req.body);
+  const copy = copyOfBusiness(readAllFromDir('profiles'), body);
   if (copy?.id && !hiddenLocked(req, copy.id)) {
-    const { hideLock: _lock, hidden: _hidden, isActive: _active, ...prof } = req.body;
+    const { hideLock: _lock, hidden: _hidden, isActive: _active, ...prof } = body;
     writeJSON(profilePath(copy.id), { ...prof, id: copy.id, ...(copy.hideLock ? { hideLock: copy.hideLock } : {}) });
   }
   res.json({ success: true });
 });
 
 // ========================
+// EACH BUSINESS ITS OWN BOOKS (v1.10.90, #326)
+// ========================
+// Maintainer: "two business should have all things double no clash with other
+// business in any way". Clients, products (with their stock), suppliers and
+// stock adjustments carry their business (ownerGstin / ownerName, as purchases
+// do). The owner is the one already on file, else the business open now: never
+// what the request says, so a phone can't put records into another business.
+// With one business the lists are answered whole, as before.
+const openBusiness = () => readJSON(PROFILE_PATH, null);
+const separateBooks = () => allCompanies().length > 1;
+// v1.10.91 (#328) - a business keeps the names and GSTINs it was saved under
+// before (formerNames / formerGstins, utils withFormerDetails), so the
+// invoices made under them stay its own. A save keeps only ones this same
+// business really had (its copies on file: `sources`), never one another saved
+// business uses now; and a business may not be saved under a name or GSTIN
+// another business had before (formerOwner: refused, never moved silently -
+// security review). So one business's records can never show in another.
+// Compared as records are matched (utils normaliseName): spaces collapsed.
+const low = (v) => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+const arr = (v) => (Array.isArray(v) ? v : []);
+const isCorrection = (a, b) => !!a && !!b && (businessKeyOf(a) === businessKeyOf(b) || (!!low(a.businessName) && low(a.businessName) === low(b.businessName)) || low(a.gstin) === low(b.gstin));
+const keepOwnFormers = (body, sources) => {
+  if (!body || typeof body !== 'object' || !('formerNames' in body || 'formerGstins' in body)) return body;
+  const own = sources.filter(Boolean);
+  const ownKeys = new Set([body, ...own].map(businessKeyOf).filter(Boolean));
+  const others = allCompanies().filter((c) => !ownKeys.has(businessKeyOf(c)));
+  const pick = (list, field, listField) => {
+    const had = new Set(own.flatMap((s) => [s[field], ...(Array.isArray(s[listField]) ? s[listField] : [])]).map(low).filter(Boolean));
+    const used = new Set(others.map((c) => low(c[field])).filter(Boolean));
+    const kept = (Array.isArray(list) ? list : []).map((x) => String(x ?? '').trim().slice(0, 200))
+      .filter((x) => x && had.has(low(x)) && !used.has(low(x)) && low(x) !== low(body[field]));
+    return [...new Map(kept.map((x) => [low(x), x])).values()].slice(-20);
+  };
+  const { formerNames, formerGstins, ...rest } = body;
+  const names = pick(formerNames, 'businessName', 'formerNames');
+  const gstins = pick(formerGstins, 'gstin', 'formerGstins');
+  return { ...rest, ...(names.length ? { formerNames: names } : {}), ...(gstins.length ? { formerGstins: gstins } : {}) };
+};
+// The other business that had this name or GSTIN before, if any (`self`: the
+// saved copies of the business being saved).
+const formerOwner = (body, self) => {
+  const name = low(body?.businessName), gstin = low(body?.gstin), key = businessKeyOf(body);
+  return allCompanies().find((c) => !self(c) && businessKeyOf(c) !== key
+    && ((name && arr(c.formerNames).some((x) => low(x) === name)) || (gstin && arr(c.formerGstins).some((x) => low(x) === gstin))));
+};
+const refuseFormer = (res, owner, body) => res.status(409).json({
+  code: 'former-details',
+  error: `"${String(body.businessName || body.gstin || '').trim()}" is what ${owner.hideLock ? 'another business' : `"${owner.businessName || owner.gstin}"`} was called before, and its old invoices still use it. Pick another name or GSTIN.`,
+});
+// A backup's businesses: their former details cleaned the same way.
+const tidyFormerDetails = () => {
+  const open = readJSON(PROFILE_PATH, null);
+  const files = [...readAllFromDir('profiles').filter((x) => x?.id).map((p) => [profilePath(p.id), p]), [PROFILE_PATH, open]];
+  for (const [file, p] of files.filter(([, x]) => x && typeof x === 'object' && ('formerNames' in x || 'formerGstins' in x))) {
+    const others = allCompanies().filter((c) => !(p.id && c.id === p.id) && businessKeyOf(c) !== businessKeyOf(p));
+    const used = (field) => new Set(others.map((c) => low(c[field])).filter(Boolean));
+    const clean = (list, field) => [...new Map(arr(list).filter((x) => typeof x === 'string' && low(x) && !used(field).has(low(x)) && low(x) !== low(p[field])).map((x) => [low(x), x.trim().slice(0, 200)])).values()].slice(-20);
+    const { formerNames, formerGstins, ...rest } = p;
+    const names = clean(formerNames, 'businessName'), gstins = clean(formerGstins, 'gstin');
+    writeJSON(file, { ...rest, ...(names.length ? { formerNames: names } : {}), ...(gstins.length ? { formerGstins: gstins } : {}) });
+  }
+  invalidateCache('profiles');
+};
+const ownerFields = (p) => ({ ownerGstin: String(p?.gstin || '').trim().toUpperCase(), ownerName: String(p?.businessName || '').trim() });
+const hasOwner = (r) => !!(r && (r.ownerGstin || r.ownerName));
+// Is this saved record one the open business may see and change?
+// Whose record it is comes from its owner fields only, never from a data.profile
+// a request could send (security review).
+const ownerOf = (r) => ({ ownerGstin: r?.ownerGstin || '', ownerName: r?.ownerName || '' });
+const ownsRecord = (r) => !r || !separateBooks() || belongsToProfile(ownerOf(r), openBusiness());
+const onlyMine = (list) => {
+  if (!separateBooks()) return list;
+  const open = openBusiness();
+  return list.filter((r) => belongsToProfile(ownerOf(r), open));
+};
+// v1.10.90 (#326, audit) - every other list (invoices, receipts, expenses,
+// purchases...) is the open business's too, by the business each record names
+// (an invoice's seller); one naming none shows under every business, as before.
+// So a phone, or a hidden business not opened, never gets another's records.
+// /api/export stays whole: backups need every business.
+const mineOnly = (list) => {
+  if (!separateBooks()) return list;
+  const open = openBusiness();
+  return list.filter((r) => belongsToProfile(r, open));
+};
+const stampOwner = (record, before) => {
+  const { ownerGstin: _g, ownerName: _n, ...rest } = record;
+  if (hasOwner(before)) return { ...rest, ownerGstin: before.ownerGstin || '', ownerName: before.ownerName || '' };
+  // One no business owns yet (books not separated: the check refused) stays
+  // so; the first business to save it must not take it from the others.
+  // With one business nothing is stamped: a later correction of both its name
+  // and GSTIN would leave stamped records with no business (review).
+  if (before || !separateBooks()) return rest;
+  const open = openBusiness();
+  return businessKeyOf(open) ? { ...rest, ...ownerFields(open) } : rest;
+};
+const notYours = (res) => res.status(404).json({ error: 'Not found in this business. Reload the page and try again.', code: 'not-found' });
+
+// v1.10.90 - a staff phone without Products and stock or Purchases moves stock
+// only by selling: the app saves the invoice, then each product with its new
+// stock. The server lets that login change a product's stock by what its own
+// invoices just moved (saved, changed, deleted or brought back from the Trash),
+// and refuses any other figure typed in (it could set any stock before).
+// (src/utils/staffAccess.js makeStockAllowance; a restart in between refuses
+// the product save: the invoice is saved, the stock is corrected from the PC).
+const stockAllowance = makeStockAllowance();
+const mayMoveStockFreely = (staff) => !staff || canAny(staff, ['stock', 'purchases']);
+const allowStock = (staff, changes) => { if (!mayMoveStockFreely(staff)) stockAllowance.allow(staff.id, changes); };
+const takeStock = (staff, id, change) => stockAllowance.take(staff.id, id, change);
+const stockFigureOk = (bill, before, staff) => stockFigureAllowed(bill, before, { stockEffect, appliedStock, stockDelta, mayDelete: can(staff, 'delete') });
+
+// ========================
 // CLIENTS
 // ========================
 app.get('/api/clients', (req, res) => {
-  const clients = readAllFromDir('clients');
+  const clients = onlyMine(readAllFromDir('clients'));
   clients.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   res.json(clients);
 });
@@ -787,16 +1106,19 @@ app.post('/api/clients', (req, res) => {
   // a change there is refused (fail closed: a saved client that can't be read
   // counts as one), and the saved balance fields are written, never the sent.
   const limited = req.staff && !can(req.staff, 'balances');
-  const clientBefore = limited ? readJSON(filePath, null) : null;
+  const onFile = readJSON(filePath, null);
+  if (!ownsRecord(onFile)) return notYours(res); // v1.10.90 - another business's client
+  const clientBefore = limited ? onFile : null;
   if (limited && ((!clientBefore && fs.existsSync(filePath)) || clientBalanceEdited(clientBefore, client))) {
     return staffRefuse(res, "Your login can't set a client's opening balance or credit limit.");
   }
-  writeJSON(filePath, limited ? keepBalances(clientBefore, client) : client);
+  writeJSON(filePath, stampOwner(limited ? keepBalances(clientBefore, client) : client, onFile));
   res.json({ success: true, id: client.id });
 });
 
 app.delete('/api/clients/:id', (req, res) => {
   const filePath = path.join(DATA_DIR, 'clients', safeFileName(req.params.id) + '.json');
+  if (!ownsRecord(readJSON(filePath, null))) return notYours(res);
   deleteFile(filePath);
   res.json({ success: true });
 });
@@ -805,7 +1127,7 @@ app.delete('/api/clients/:id', (req, res) => {
 // TERMS TEMPLATES
 // ========================
 app.get('/api/templates', (req, res) => {
-  let templates = readAllFromDir('templates');
+  let templates = mineOnly(readAllFromDir('templates'));
   if (templates.length === 0) {
     // Seed default template
     const defaultTpl = {
@@ -833,7 +1155,8 @@ app.post('/api/templates', (req, res) => {
   const tpl = req.body;
   if (!tpl.id) tpl.id = 'tpl_' + Date.now() + crypto.randomBytes(3).toString('hex');
   const filePath = path.join(DATA_DIR, 'templates', safeFileName(tpl.id) + '.json');
-  writeJSON(filePath, tpl);
+  // v1.10.90 (#326) - a new template is the open business's (its items are its products).
+  writeJSON(filePath, stampOwner(tpl, readJSON(filePath, null)));
   res.json({ success: true, id: tpl.id });
 });
 
@@ -847,7 +1170,7 @@ app.delete('/api/templates/:id', (req, res) => {
 // PRODUCTS / INVENTORY
 // ========================
 app.get('/api/products', (req, res) => {
-  const products = readAllFromDir('products');
+  const products = onlyMine(readAllFromDir('products'));
   products.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
   res.json(products);
 });
@@ -861,15 +1184,23 @@ app.post('/api/products', (req, res) => {
   const filePath = path.join(DATA_DIR, 'products', safeFileName(product.id) + '.json');
   // v1.10.90 (#288) - selling moves stock; adding or changing a product is
   // Products and stock (or Purchases, whose bills update their products).
-  if (req.staff && !canAny(req.staff, ['stock', 'purchases']) && productEdited(readJSON(filePath, null), product)) {
+  const onFile = readJSON(filePath, null);
+  if (!ownsRecord(onFile)) return notYours(res); // v1.10.90 - another business's product
+  const stockChange = Math.round(((Number(product.stock) || 0) - (Number(onFile?.stock) || 0)) * 1000) / 1000;
+  if (req.staff && !mayMoveStockFreely(req.staff) && onFile && stockChange && !productEdited(stampOwner(onFile, onFile), stampOwner(product, onFile))
+    && !takeStock(req.staff, String(onFile.id), stockChange)) {
+    return staffRefuse(res, 'Your login changes stock only by selling. Ask for the Products and stock tick to correct a stock figure.');
+  }
+  if (req.staff && !canAny(req.staff, ['stock', 'purchases']) && productEdited(onFile && stampOwner(onFile, onFile), stampOwner(product, onFile))) {
     return staffRefuse(res, "Your login can't add or change products, only sell them.");
   }
-  writeJSON(filePath, product);
+  writeJSON(filePath, stampOwner(product, onFile));
   res.json({ success: true, id: product.id });
 });
 
 app.delete('/api/products/:id', (req, res) => {
   const filePath = path.join(DATA_DIR, 'products', safeFileName(req.params.id) + '.json');
+  if (!ownsRecord(readJSON(filePath, null))) return notYours(res);
   deleteFile(filePath);
   res.json({ success: true });
 });
@@ -898,6 +1229,7 @@ function stockMoves(changes, skipMissing) {
     if (typeof change !== 'number' || !Number.isFinite(change)) throw { status: 400, code: 'bad-request' };
     const product = readJSON(file, null);
     if (!product) { if (skipMissing) continue; throw { status: 400, code: 'Product not found. Reload the page and try again.' }; }
+    if (!ownsRecord(product)) throw { status: 400, code: 'Product not found in this business. Reload the page and try again.' }; // v1.10.90
     if (product.kind === 'service') continue; // #121 - no stock to move
     out.push({ file, before: product, after: { ...product, stock: Math.round(((Number(product.stock) || 0) + change) * 1000) / 1000 } });
   }
@@ -918,7 +1250,7 @@ function commitStock(moves, finish) {
 }
 
 app.get('/api/productions', (req, res) => {
-  const rows = readAllFromDir('productions');
+  const rows = mineOnly(readAllFromDir('productions'));
   rows.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   res.json(rows);
 });
@@ -963,7 +1295,7 @@ app.delete('/api/productions/:id', (req, res) => {
 // EXPENSES
 // ========================
 app.get('/api/expenses', (req, res) => {
-  const expenses = readAllFromDir('expenses');
+  const expenses = mineOnly(readAllFromDir('expenses'));
   expenses.sort((a, b) => new Date(b.date) - new Date(a.date));
   res.json(expenses);
 });
@@ -986,17 +1318,26 @@ app.delete('/api/expenses/:id', (req, res) => {
 // RECURRING INVOICES
 // ========================
 app.get('/api/recurring', (req, res) => {
-  const items = readAllFromDir('recurring');
+  const all = readAllFromDir('recurring');
+  // v1.10.90 (security review) - the same rule as billing and saving.
+  const items = separateBooks() ? all.filter((t) => t && templateIsMine(t, openBusiness())) : all;
   items.sort((a, b) => (a.clientName || '').localeCompare(b.clientName || ''));
   res.json(items);
 });
 
 app.post('/api/recurring', (req, res) => {
-  const item = req.body;
-  if (!item.id) item.id = 'rec_' + Date.now() + crypto.randomBytes(3).toString('hex');
-  const filePath = path.join(DATA_DIR, 'recurring', safeFileName(item.id) + '.json');
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const id = body.id || 'rec_' + Date.now() + crypto.randomBytes(3).toString('hex');
+  const filePath = path.join(DATA_DIR, 'recurring', safeFileName(id) + '.json');
+  // v1.10.90 (security review) - with separate books the business a template
+  // bills is set here: the one on file, else the open one; never a profile id
+  // or name sent with it.
+  const onFile = readJSON(filePath, null);
+  const { profileId: _pid, profileBusinessName: _pname, ownerGstin: _g, ownerName: _n, ...rest } = body;
+  const item = !separateBooks() ? { ...body, id }
+    : { ...rest, id, ...(hasOwner(onFile) ? { ownerGstin: onFile.ownerGstin || '', ownerName: onFile.ownerName || '' } : ownerFields(openBusiness())) };
   writeJSON(filePath, item);
-  res.json({ success: true, id: item.id });
+  res.json({ success: true, id });
 });
 
 app.delete('/api/recurring/:id', (req, res) => {
@@ -1009,7 +1350,7 @@ app.delete('/api/recurring/:id', (req, res) => {
 // RECEIPTS / PAYMENT VOUCHERS
 // ========================
 app.get('/api/receipts', (req, res) => {
-  const receipts = readAllFromDir('receipts');
+  const receipts = mineOnly(readAllFromDir('receipts'));
   receipts.sort((a, b) => new Date(b.date) - new Date(a.date));
   res.json(receipts);
 });
@@ -1040,7 +1381,7 @@ app.delete('/api/receipts/:id', (req, res) => {
 // PURCHASES (Purchase Bills for ITC)
 // ========================
 app.get('/api/purchases', (req, res) => {
-  const purchases = readAllFromDir('purchases');
+  const purchases = mineOnly(readAllFromDir('purchases'));
   purchases.sort((a, b) => new Date(b.date) - new Date(a.date));
   res.json(purchases);
 });
@@ -1070,7 +1411,7 @@ app.delete('/api/purchases/:id', (req, res) => {
 // reports read data/purchases, and an order is not a bill. Never deleted:
 // a PO is cancelled instead, so its number stays accounted for.
 app.get('/api/purchase-orders', (req, res) => {
-  const orders = readAllFromDir('purchase-orders');
+  const orders = mineOnly(readAllFromDir('purchase-orders'));
   orders.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.poNumber || '').localeCompare(String(a.poNumber || '')));
   res.json(orders);
 });
@@ -1093,7 +1434,7 @@ app.post('/api/purchase-orders', (req, res) => {
 // ones keep their number; Delete removes the file (the page puts the stock
 // back first, as for a purchase bill).
 app.get('/api/debit-notes', (req, res) => {
-  const notes = readAllFromDir('debit-notes');
+  const notes = mineOnly(readAllFromDir('debit-notes'));
   notes.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.dnNumber || '').localeCompare(String(a.dnNumber || '')));
   res.json(notes);
 });
@@ -1123,7 +1464,7 @@ app.delete('/api/debit-notes/:id', (req, res) => {
 // kept per business (ownerGstin / ownerName, as purchases are). A bill keeps
 // its own copy of the supplier's details, so deleting one changes no bill.
 app.get('/api/suppliers', (req, res) => {
-  const list = readAllFromDir('suppliers');
+  const list = onlyMine(readAllFromDir('suppliers'));
   list.sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { sensitivity: 'base' }));
   res.json(list);
 });
@@ -1140,7 +1481,9 @@ app.post('/api/suppliers', (req, res) => {
   const dir = path.join(DATA_DIR, 'suppliers');
   const filePath = path.join(dir, safeFileName(sup.id) + '.json');
   if (!isPathInside(filePath, dir)) return errRes(res, 400, 'invalid-path');
-  writeJSON(filePath, sup);
+  const onFile = readJSON(filePath, null);
+  if (!ownsRecord(onFile)) return notYours(res); // v1.10.90
+  writeJSON(filePath, stampOwner(sup, onFile));
   res.json({ success: true, id: sup.id });
 });
 
@@ -1148,6 +1491,7 @@ app.delete('/api/suppliers/:id', (req, res) => {
   const dir = path.join(DATA_DIR, 'suppliers');
   const filePath = path.join(dir, safeFileName(req.params.id) + '.json');
   if (!isPathInside(filePath, dir)) return errRes(res, 400, 'invalid-path');
+  if (!ownsRecord(readJSON(filePath, null))) return notYours(res);
   deleteFile(filePath);
   res.json({ success: true });
 });
@@ -1158,7 +1502,7 @@ app.delete('/api/suppliers/:id', (req, res) => {
 // entry keeps what it moved (stockApplied) for the stock report's earlier dates.
 const ADJ_DIR = path.join(DATA_DIR, 'stock-adjustments');
 app.get('/api/stock-adjustments', (req, res) => {
-  const list = readAllFromDir('stock-adjustments');
+  const list = onlyMine(readAllFromDir('stock-adjustments'));
   list.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   res.json(list);
 });
@@ -1185,6 +1529,10 @@ app.post('/api/stock-adjustments', (req, res) => {
     stockApplied: { [a.productId]: a.quantity },
     createdAt: new Date().toISOString(),
   };
+  // v1.10.90 - it belongs to its product's business, and only the open one's products move.
+  const product = readJSON(path.join(DATA_DIR, 'products', safeFileName(a.productId) + '.json'), null);
+  if (product && !ownsRecord(product)) return notYours(res);
+  Object.assign(record, stampOwner({}, hasOwner(product) ? product : null));
   writeJSON(filePath, record);
   res.json({ success: true, id, record });
 });
@@ -1195,6 +1543,7 @@ app.delete('/api/stock-adjustments/:id', (req, res) => {
   if (!isPathInside(filePath, ADJ_DIR)) return errRes(res, 400, 'invalid-path');
   const record = readJSON(filePath, null);
   if (!record) return errRes(res, 404, 'not-found');
+  if (!ownsRecord(record)) return notYours(res);
   deleteFile(filePath);
   res.json({ success: true, record });
 });
@@ -1203,7 +1552,7 @@ app.delete('/api/stock-adjustments/:id', (req, res) => {
 // and expenses is read from those, never copied here). Checked with the same
 // rules as the form, and only known fields are stored.
 app.get('/api/cash-book', (req, res) => {
-  const entries = readAllFromDir('cash-book');
+  const entries = mineOnly(readAllFromDir('cash-book'));
   entries.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   res.json(entries);
 });
@@ -1241,7 +1590,7 @@ app.delete('/api/cash-book/:id', (req, res) => {
 // owner's money in and out, and opening balances (src/utils/transfers.js).
 // Checked with the same rules as the form; only known fields are stored.
 app.get('/api/transfers', (req, res) => {
-  const entries = readAllFromDir('transfers');
+  const entries = mineOnly(readAllFromDir('transfers'));
   entries.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
   res.json(entries);
 });
@@ -1288,7 +1637,7 @@ const WORK_FOLDERS = {
 for (const [dir, { prefix, check, clean }] of Object.entries(WORK_FOLDERS)) {
   const folder = path.join(DATA_DIR, dir);
   app.get(`/api/${dir}`, (req, res) => {
-    const list = readAllFromDir(dir);
+    const list = mineOnly(readAllFromDir(dir));
     list.sort((a, b) => String(b.date || b.month || '').localeCompare(String(a.date || a.month || '')) || String(a.name || '').localeCompare(String(b.name || '')));
     res.json(list);
   });
@@ -1333,7 +1682,7 @@ const badBankStatement = (st) => {
 };
 
 app.get('/api/bank-statements', (req, res) => {
-  const statements = readAllFromDir('bank-statements');
+  const statements = mineOnly(readAllFromDir('bank-statements'));
   statements.sort((a, b) => String(b.importedAt || '').localeCompare(String(a.importedAt || '')));
   res.json(statements);
 });
@@ -1435,8 +1784,17 @@ app.post('/api/profiles', (req, res) => {
   if (!prof.id) prof.id = 'biz_' + Date.now() + crypto.randomBytes(3).toString('hex');
   if (hiddenLocked(req, prof.id)) return res.status(403).json({ error: 'This company is hidden: open it with its PIN first', code: 'hidden-locked' });
   const filePath = profilePath(prof.id);
-  const kept = readJSON(filePath, null)?.hideLock;
-  writeJSON(filePath, kept ? { ...prof, hideLock: kept } : prof);
+  const onFile = readJSON(filePath, null);
+  const kept = onFile?.hideLock;
+  // v1.10.91 (#328) - former names: only this business's own (see keepOwnFormers).
+  const open = readJSON(PROFILE_PATH, null);
+  if (!onFile || businessKeyOf(onFile) !== businessKeyOf(prof)) {
+    const owner = formerOwner(prof, (c) => c.id === prof.id || (!!onFile && businessKeyOf(c) === businessKeyOf(onFile)));
+    if (owner) return refuseFormer(res, owner, prof);
+  }
+  const toSave = keepOwnFormers(prof, [onFile, businessKeyOf(open) === businessKeyOf(prof) ? open : null]);
+  writeJSON(filePath, kept ? { ...toSave, hideLock: kept } : toSave);
+  if (onFile) carryLock(businessKeyOf(onFile), businessKeyOf(prof)); // v1.10.90 (#326)
   res.json({ success: true, id: prof.id });
 });
 
@@ -1506,10 +1864,54 @@ const withLock = (meta, lock, staff) => ({
   ...withoutLock(meta), ...(lock ? { [LOCK_KEY]: lock } : {}), ...(Array.isArray(staff) && staff.length ? { [STAFF_KEY]: staff } : {}),
 });
 
+// v1.10.90 (#326, security review) - the numbering settings are kept under each
+// business's GSTIN (or name). A business hidden behind a PIN, and not opened
+// with it, is shown there under a code instead, so its GSTIN is not read
+// through them; a save turns the code back, and its entries are always kept.
+const BUSINESS_KEYED = new Set(['invoiceNumberSeries', 'autoPrefixNotice', 'numberSeriesOwner']);
+const HIDDEN_CODE_SECRET = crypto.randomBytes(16);
+function hiddenCodes(req) {
+  const codes = new Map(); // real key -> code
+  for (const p of readAllFromDir('profiles')) {
+    const key = businessKeyOf(p);
+    if (key && p.hideLock && p.id && !hasHiddenKey(req, p.id)) {
+      codes.set(key, `hidden-${crypto.createHmac('sha256', HIDDEN_CODE_SECRET).update(key).digest('hex').slice(0, 12)}`);
+    }
+  }
+  return codes;
+}
+const maskKeys = (value, codes) => {
+  if (typeof value === 'string') return codes.get(value) || value;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [codes.get(k) || k, v]));
+};
+function unmaskKeys(sent, saved, codes, isMap) {
+  const real = new Map([...codes].map(([key, code]) => [code, key]));
+  if (!isMap) {
+    // numberSeriesOwner: a hidden business keeps it; a code turns back into its key.
+    if (typeof saved === 'string' && codes.has(saved)) return saved;
+    return typeof sent === 'string' && sent.startsWith('hidden-') ? (real.get(sent) || saved) : sent;
+  }
+  // A list kept per business: anything else counts as empty, and the hidden
+  // businesses' entries are still kept (review).
+  if (!sent || typeof sent !== 'object' || Array.isArray(sent)) sent = {};
+  const out = {};
+  for (const [k, v] of Object.entries(sent)) {
+    if (k.startsWith('hidden-')) { if (real.has(k)) out[real.get(k)] = v; } else if (!codes.has(k)) out[k] = v;
+  }
+  // A hidden business's own entries stay as saved, whatever was sent.
+  for (const key of codes.keys()) {
+    if (saved && typeof saved === 'object' && key in saved) out[key] = saved[key];
+    else delete out[key];
+  }
+  return out;
+}
+
 app.get('/api/meta/:key', (req, res) => {
   if (LOCK_KEYS.includes(req.params.key.toLowerCase())) return errRes(res, 403, 'forbidden');
   const meta = readJSON(META_PATH, {});
-  res.json({ value: meta[req.params.key] ?? null });
+  const value = meta[req.params.key] ?? null;
+  res.json({ value: BUSINESS_KEYED.has(req.params.key) ? maskKeys(value, hiddenCodes(req)) : value });
 });
 
 app.post('/api/meta/:key', (req, res) => {
@@ -1522,7 +1924,9 @@ app.post('/api/meta/:key', (req, res) => {
     || req.params.key.toLowerCase() === PERIOD_LOCK_KEY.toLowerCase()) return errRes(res, 403, 'forbidden'); // v1.10.85: /api/period-lock only
   if (!req.body || !('value' in req.body)) return errRes(res, 400, 'bad-request');
   const meta = readJSON(META_PATH, {});
-  meta[req.params.key] = req.body.value;
+  meta[req.params.key] = BUSINESS_KEYED.has(req.params.key)
+    ? unmaskKeys(req.body.value, meta[req.params.key], hiddenCodes(req), req.params.key !== 'numberSeriesOwner')
+    : req.body.value;
   writeJSON(META_PATH, meta);
   res.json({ success: true });
 });
@@ -2214,6 +2618,7 @@ app.post('/api/import', (req, res) => {
   (data.recurring || []).forEach(r => upsertOne('recurring', r, 'recurringCount', 'recurringSkipped'));
   (data.receipts || []).forEach(r => upsertOne('receipts', r, 'receiptCount', 'receiptSkipped'));
   (data.profiles || []).forEach(p => upsertOne('profiles', p, 'profileCount', 'profileSkipped'));
+  tidyFormerDetails(); // v1.10.91 (#328, security review)
   (data.purchases || []).forEach(p => upsertOne('purchases', p, 'purchaseCount', 'purchaseSkipped'));
   // v1.10.83 (#115) - saved as they are: the products in the same backup
   // already hold the stock these entries moved, so nothing is applied again.
@@ -2276,7 +2681,7 @@ app.post('/api/import', (req, res) => {
       for (const [k, v] of Object.entries(data.meta)) {
         if (k.startsWith('counter_') && Number(v) > (Number(meta[k]) || 0)) meta[k] = Number(v);
         // v1.10.89 (#279) - what each business's new invoices start with.
-        if (/^(invoiceDisplayOptions|defaultTermsId|lastTermsPreset)@@/.test(k) && meta[k] == null) meta[k] = v;
+        if (/^(invoiceDisplayOptions|defaultTermsId|lastTermsPreset|stockAlertSettings)@@/.test(k) && meta[k] == null) meta[k] = v;
       }
       writeJSON(META_PATH, meta);
     }
@@ -2402,11 +2807,48 @@ app.post('/api/save-pdf', express.raw({ type: 'application/pdf', limit: '20mb' }
 // An own series is filed under the business's GSTIN, or its name when it has
 // none. When Settings saves the business under a new GSTIN or name, its series
 // and counters move with it, so it keeps numbering where it was.
+// v1.10.90 (#326) - a business saved under a corrected GSTIN or name keeps its
+// own clients, products, suppliers and stock adjustments: their owner fields
+// move from the old details to the new. { from: {gstin, businessName}, to: {...} }.
+const OWNED_FOLDERS = ['clients', 'products', 'suppliers', 'stock-adjustments'];
+app.post('/api/business-owner/rename', (req, res) => {
+  if (req.staff && !can(req.staff, 'settings')) return staffRefuse(res, "Your login can't change the business details.");
+  const { from, to } = req.body || {};
+  const ok = (p) => p && typeof p === 'object' && !Array.isArray(p) && businessKeyOf(p);
+  if (!ok(from) || !ok(to) || businessKeyOf(from) === businessKeyOf(to)) return errRes(res, 400, 'bad-request');
+  // Only the business on screen may be renamed this way.
+  if (businessKeyOf(to) !== businessKeyOf(openBusiness())) return errRes(res, 409, 'conflict');
+  // A correction keeps the name or the GSTIN (security review): never another
+  // business, saved or hidden, whose records would be pulled into this one.
+  const same = (a, b) => { const x = String(a || '').trim().toLowerCase(); return !!x && x === String(b || '').trim().toLowerCase(); };
+  const noGstin = !String(from.gstin || '').trim() && !String(to.gstin || '').trim();
+  if (!same(from.businessName, to.businessName) && !same(from.gstin, to.gstin) && !noGstin) return errRes(res, 409, 'conflict');
+  const fromKey = businessKeyOf(from);
+  const others = allCompanies().filter((c) => businessKeyOf(c) !== businessKeyOf(to));
+  if (others.some((c) => businessKeyOf(c) === fromKey || same(c.gstin, from.gstin) || same(c.businessName, from.businessName))) return errRes(res, 409, 'conflict');
+  let moved = 0;
+  for (const folder of OWNED_FOLDERS) {
+    for (const rec of readAllFromDir(folder)) {
+      if (!hasOwner(rec) || businessKeyOf({ gstin: rec.ownerGstin, businessName: rec.ownerName }) !== fromKey || !rec.id) continue;
+      const file = path.join(DATA_DIR, folder, safeFileName(rec.id) + '.json');
+      if (!isPathInside(file, path.join(DATA_DIR, folder))) continue;
+      writeJSON(file, { ...rec, ...ownerFields(to) });
+      moved += 1;
+    }
+    invalidateCache(folder);
+  }
+  carryLock(fromKey, businessKeyOf(to));
+  res.json({ success: true, moved });
+});
+
 app.post('/api/number-series/rename', (req, res) => {
   const { from, to } = req.body || {};
   if (!from || !to || typeof from !== 'string' || typeof to !== 'string' || from === to) return errRes(res, 400, 'bad-request');
   const meta = readJSON(META_PATH, {});
   const series = meta.invoiceNumberSeries || {};
+  // v1.10.90 (#326) - so does "keeps the shared numbering" (review: a business
+  // added later would otherwise take it and this one get a new series).
+  if (meta.numberSeriesOwner === from) { meta.numberSeriesOwner = to; writeJSON(META_PATH, meta); }
   if (!series[from] || series[to]) return res.json({ moved: false });
   series[to] = series[from];
   delete series[from];
@@ -2681,13 +3123,12 @@ app.get('/api/check-update', async (req, res) => {
   try {
     // The GitHub Releases API: the latest release's tag and notes. 4s timeout
     // so a flaky network can't lock the UI.
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 4000);
+    // v1.10.91 - the 4 s now covers reading the reply too (it was cleared
+    // before the body was read, so a reply that stalled could hang here).
     const relRes = await fetch('https://api.github.com/repos/IamRamgarhia/Free-GST-Billing-Software/releases/latest', {
-      signal: ctrl.signal,
+      signal: AbortSignal.timeout(4000),
       headers: { 'Accept': 'application/vnd.github+json', 'User-Agent': 'FreeGSTBill-update-check' },
     }).catch(() => null);
-    clearTimeout(t);
 
     let releaseNotes = null;
     let releaseUrl = null;
@@ -3504,7 +3945,9 @@ setTimeout(() => runDailyBackup().then(async () => {
   let names = [];
   try { names = fs.readdirSync(BACKUPS_DIR).filter(n => DATE_DIR.test(n)); } catch { return; }
   for (const name of names) {
-    const n = await movePicturesOut(path.join(BACKUPS_DIR, name), (m) => console.warn(`[pictures] backup ${name}: ${m}`)).catch(() => 0);
+    const dir = path.join(BACKUPS_DIR, name);
+    if (picturesDone(dir)) continue; // v1.10.91 (#332) - looked through before
+    const n = await movePicturesOut(dir, (m) => console.warn(`[pictures] backup ${name}: ${m}`)).then((k) => { markPicturesDone(dir); return k; }).catch(() => 0);
     if (n) console.log(`[pictures] backup ${name}: ${n} records slimmed`);
   }
 }), 5000);
@@ -3996,7 +4439,7 @@ app.get('/api/trash', (req, res) => {
         } catch { return null; }
       })
       .filter(Boolean);
-    res.json(files);
+    res.json(mineOnly(files));
   } catch (err) { errRes(res, 500, 'server-error', err); }
 });
 
@@ -4367,14 +4810,35 @@ const templateHasEnded = (tpl, today) =>
 // daily auto-fire and by the app's "Generate Now", so both produce the same
 // invoice (Generate Now used to do its own simplified maths in the browser:
 // no CGST/SGST/IGST split, no end conditions, interval ignored).
-function generateFromTemplate(tpl, today) {
-      // The business this template bills for: the one it was assigned to
-      // (ownerGstin), else its saved profile id / name, else the active one.
-      const profiles = readAllFromDir('profiles').map(publicProfile); // never the hide PIN's hash
-      let profile = profiles.find(p => p.gstin && tpl.ownerGstin && p.gstin === tpl.ownerGstin)
-                 || profiles.find(p => p.id && tpl.profileId && p.id === tpl.profileId)
-                 || profiles.find(p => p.businessName && p.businessName === (tpl.profileBusinessName || tpl.ownerName))
-                 || readJSON(PROFILE_PATH, {});
+// The business a template bills for: the one it was assigned to (ownerGstin),
+// else its saved profile id / name, else the active one.
+// (security review) Names compared as business keys are; with separate books
+// a template naming a business no longer saved bills none (null), never the
+// one that happens to be open.
+function templateBusiness(tpl) {
+  const profiles = allCompanies().map(publicProfile); // never the hide PIN's hash
+  const g = (x) => String(x || '').trim().toUpperCase();
+  const n = (x) => (String(x || '').trim() ? businessKeyOf({ businessName: x }) : '');
+  const found = profiles.find(p => g(p.gstin) && g(p.gstin) === g(tpl.ownerGstin))
+    || profiles.find(p => p.id && tpl.profileId && p.id === tpl.profileId)
+    || profiles.find(p => n(p.businessName) && n(p.businessName) === n(tpl.profileBusinessName || tpl.ownerName))
+    // v1.10.91 (#328) - or a name or GSTIN its business had before.
+    || profiles.find(p => wasFormerly({ ownerGstin: tpl.ownerGstin, ownerName: tpl.profileBusinessName || tpl.ownerName }, p));
+  if (found) return found;
+  const namesOne = tpl.ownerGstin || tpl.ownerName || tpl.profileId || tpl.profileBusinessName;
+  return namesOne && separateBooks() ? null : readJSON(PROFILE_PATH, {});
+}
+// A template is the open business's only when both its seller and the
+// business it will bill say so (security review).
+const templateIsMine = (tpl, open) => belongsToProfile(tpl, open) && businessKeyOf(templateBusiness(tpl)) === businessKeyOf(open);
+// billsNow: the invoices already read, when many templates are due at once.
+function generateFromTemplate(tpl, today, billsNow = null) {
+      const profile = templateBusiness(tpl);
+      // (security review) Its own GSTIN / name must agree with the business found;
+      // the message names only the template (logs are pasted into bug reports).
+      if (!profile || (separateBooks() && !belongsToProfile(tpl, profile))) {
+        throw new Error(`Recurring invoice (template ${tpl.id}) not made: the business it bills is no longer saved. Open the template and save it again.`);
+      }
 
       const prefix = (tpl.invoiceType === 'proforma' ? 'EST'
                    : tpl.invoiceType === 'quotation' ? 'QUO'
@@ -4403,7 +4867,8 @@ function generateFromTemplate(tpl, today) {
       // invoice screen. templateTotals (src/utils.js) is shared with the
       // Recurring screen, so the amount it shows is the amount billed.
       // The client's sales so far this year, for the ₹50L TCS/TDS threshold.
-      const ytd = clientYearToDate(readAllFromDir('bills'), tpl.clientName, today);
+      // v1.10.90 (#326, audit) - this business's sales only: the limit is per seller.
+      const ytd = clientYearToDate((billsNow || readAllFromDir('bills')).filter((b) => belongsToProfile(b, profile)), tpl.clientName, today);
       // v1.10.85 (#180) - a template made before 1 April 2026 bills under the 2025 Act's sections.
       // v1.10.88 - a new invoice: CGST + SGST add up to its tax exactly (GST_SPLIT_EXACT).
       const opts = { ...withNewActSections(tpl.invoiceOptions || {}, invoiceDate), gstSplit: GST_SPLIT_EXACT };
@@ -4474,17 +4939,25 @@ function generateFromTemplate(tpl, today) {
 }
 
 async function processDueRecurring() {
+  await booksSeparated; // v1.10.90 (#326) - never on books being separated (review)
   const today = localToday();
   const templates = readAllFromDir('recurring');
   let fired = 0;
   const yieldToLoop = () => new Promise(r => setImmediate(r));
+  // v1.10.91 (#332) - every new invoice cleared the list, so each due template
+  // read every invoice again (after a long break: dozens of times at start).
+  // Read once, in the background, and the new ones added as they are made.
+  let billsNow = null;
   for (const tpl of templates) {
     await yieldToLoop();
     if (!tpl || !templateIsActive(tpl)) continue;
     if (!tpl.nextDate || tpl.nextDate > today) continue;
     if (templateHasEnded(tpl, today)) continue;
     try {
-      generateFromTemplate(tpl, today);
+      if (!billsNow) { await warmDir('bills'); billsNow = [...readAllFromDir('bills')]; }
+      const made = generateFromTemplate(tpl, today, billsNow);
+      const saved = made && readJSON(path.join(DATA_DIR, 'bills', safeFileName(made) + '.json'), null);
+      if (saved) billsNow.push(saved);
       fired += 1;
     } catch (err) {
       logFatal(err, 'recurring');
@@ -4505,7 +4978,8 @@ async function processDueRecurring() {
 app.post('/api/recurring/:id/generate', (req, res) => {
   try {
     const tpl = readAllFromDir('recurring').find(t => t && t.id === req.params.id);
-    if (!tpl) return res.status(404).json({ error: 'Recurring template not found' });
+    // Checked with the business the invoice will be made for (security review).
+    if (!tpl || (separateBooks() && !templateIsMine(tpl, openBusiness()))) return res.status(404).json({ error: 'Recurring template not found' });
     const today = localToday();
     if (templateHasEnded(tpl, today)) {
       return res.status(409).json({ error: 'This template has reached its end date or number of invoices' });
@@ -4519,7 +4993,128 @@ app.post('/api/recurring/:id/generate', (req, res) => {
 });
 
 // (--after-pid, the wait for the old copy on Restart, is at the top: before the lock.)
+// ========================
+// EACH BUSINESS ITS OWN BOOKS: books made before v1.10.90 (#326)
+// ========================
+// With two or more businesses, clients, products and suppliers no business owns
+// yet are given to the business that uses them, with a copy for each other
+// business that uses them too, and each copy's stock is worked out from that
+// business's own bills and purchases (src/utils/separateBooks.js; it refuses,
+// changing nothing, unless the stock of the copies adds up to today's). Today's
+// daily backup is made first and is the way back. Then each business on the
+// shared invoice numbering, but one, gets its own (src/utils/autoSeries.js).
+// One business: nothing is read or written.
+const SEPARATE_FOLDERS = {
+  products: 'products', clients: 'clients', suppliers: 'suppliers', stockAdjustments: 'stock-adjustments',
+  bills: 'bills', purchases: 'purchases', purchaseOrders: 'purchase-orders', recurring: 'recurring',
+  debitNotes: 'debit-notes', productions: 'productions', clientMaterial: 'client-material', jobWork: 'job-work',
+  trash: 'trash', // invoices in the Trash: pointed at their business's copies, never counted
+  receipts: 'receipts', // old receipts with no business: given the one they belong to
+  templates: 'templates', // a saved template goes to the business whose products it uses
+};
+const SEPARATE_REPORT = path.join(DATA_DIR, 'separate-books-report.json');
+// v1.10.91 (#332) - the records with no owner, and a short mark of them and of
+// the businesses: the same mark at the next start means nothing new to plan.
+const OWNERLESS_FOLDERS = ['clients', 'products', 'suppliers', 'stock-adjustments', 'receipts'];
+function ownerlessNow(companies) {
+  const list = OWNERLESS_FOLDERS.flatMap((f) => readAllFromDir(f).filter((r) => r?.id && !hasOwner(r)).map((r) => `${f}/${r.id}`));
+  const mark = crypto.createHash('sha256').update(`${list.sort().join('\n')}|${companies.map(businessKeyOf).sort().join(',')}`).digest('hex').slice(0, 16);
+  return { list, mark };
+}
+async function separateOwnRecords(why) {
+  // Plan and write with no wait in between, so nothing saved meanwhile is
+  // written over by an older plan (reviews). Every file is copied as it was to
+  // backups/before-separate-<time> first: the way back. (Not waiting for the
+  // daily backup: its copy to an extra folder can take long, review.)
+  // Nothing without an owner: nothing to plan (each later start is quick).
+  // v1.10.91 (#332) - the folders are read first in the background (warmDir),
+  // so the server keeps answering; the plan below then reads them from memory.
+  for (const f of OWNERLESS_FOLDERS) await warmDir(f);
+  const companies = allCompanies();
+  const { list: ownerless, mark } = ownerlessNow(companies);
+  if (!ownerless.length) return;
+  // v1.10.91 (#332) - a run that left records without an owner (on purpose, as
+  // stock adjustments, or because the plan was refused) read every folder of
+  // the books again at EVERY start, and the server answered nobody meanwhile:
+  // "stuck at starting screen". At start it runs again only when those records
+  // or the businesses have changed since.
+  const lastReport = readJSON(SEPARATE_REPORT, {}) || {};
+  if (why === 'start' && lastReport.ownerlessMark === mark) return;
+  const remember = (report) => writeJSON(SEPARATE_REPORT, { ...report, ownerlessMark: mark });
+  for (const f of new Set(Object.values(SEPARATE_FOLDERS))) await warmDir(f);
+  const all = Object.fromEntries(Object.entries(SEPARATE_FOLDERS).map(([key, folder]) => [key, readAllFromDir(folder)]));
+  const { writes, report } = planSeparation(all, companies, readJSON(PROFILE_PATH, null));
+  if (!report.ok) {
+    remember({ ...report, at: new Date().toISOString(), why });
+    console.warn(`[separate] the businesses were not separated, nothing changed: ${report.reason}`);
+    return;
+  }
+  if (!writes.length) { remember(lastReport); return; }
+  // The files as they were just before, exactly: the way back for this change.
+  const before = path.join(BACKUPS_DIR, `before-separate-${Date.now()}`);
+  const targets = writes.map((w) => {
+    const dir = path.join(DATA_DIR, w.folder);
+    return { ...w, dir, file: path.join(dir, safeFileName(w.id) + '.json') };
+  }).filter((t) => isPathInside(t.file, t.dir) && t.record && typeof t.record === 'object');
+  for (const t of targets) {
+    if (!fs.existsSync(t.file)) continue;
+    fs.mkdirSync(path.join(before, t.folder), { recursive: true });
+    fs.copyFileSync(t.file, path.join(before, t.folder, path.basename(t.file)));
+  }
+  for (const t of targets) {
+    // A trashed invoice keeps its date: the Trash is emptied 30 days after it (ERR-084).
+    const when = t.folder === 'trash' && fs.existsSync(t.file) ? fs.statSync(t.file).mtime : null;
+    writeJSON(t.file, t.record);
+    if (when) { try { fs.utimesSync(t.file, when, when); } catch { /* the date only */ } }
+  }
+  for (const folder of new Set(targets.map((t) => t.folder))) invalidateCache(folder);
+  // The mark of what is left without an owner now, so the next start can skip.
+  writeJSON(SEPARATE_REPORT, { ...report, at: new Date().toISOString(), why, before: path.basename(before), ownerlessMark: ownerlessNow(companies).mark });
+  console.log(`[separate] each business now has its own clients, products and suppliers (${targets.length} files; the files before are in backups/${path.basename(before)})`);
+}
+function assignOwnSeries() {
+  const meta = readJSON(META_PATH, {});
+  // v1.10.91 (#332) - every bill was read at every start; only needed to pick
+  // which business keeps the shared numbering, which is rarely asked.
+  let bills = null;
+  const { owner, add, notice } = planOwnSeries({
+    companies: allCompanies(), seriesMap: meta.invoiceNumberSeries || {}, shared: meta.invoiceNumberSettings || {},
+    billsOf: (key) => (bills ||= readAllFromDir('bills')).filter((b) => businessKeyOf(b?.data?.profile) === key).length,
+    ownerKey: meta.numberSeriesOwner || '', activeKey: businessKeyOf(readJSON(PROFILE_PATH, null)),
+  });
+  if (!Object.keys(add).length && (meta.numberSeriesOwner || '') === owner) return;
+  const next = readJSON(META_PATH, {});
+  next.invoiceNumberSeries = { ...(next.invoiceNumberSeries || {}), ...add };
+  next.numberSeriesOwner = owner;
+  next.autoPrefixNotice = { ...(next.autoPrefixNotice || {}), ...notice };
+  writeJSON(META_PATH, next);
+  for (const [key, prefix] of Object.entries(notice)) console.log(`[separate] ${key} now numbers on its own, prefix ${prefix}`);
+}
+// Runs again after an import or a restore, and when a business is added (not
+// on a save of its details, a corrected GSTIN or name - the same number of
+// businesses - nor to switch business). At most one run waits (reviews).
+let separationQueued = false;
+let separatedCount = 0;
+function separateBooksNow(why) {
+  if (/profiles/.test(why) && allCompanies().length <= separatedCount) return booksSeparated;
+  if (separationQueued) return booksSeparated;
+  separationQueued = true;
+  booksSeparated = booksSeparated
+    .then(async () => {
+      separationQueued = false;
+      separatedCount = allCompanies().length;
+      if (allCompanies().length < 2 || readJSON(META_PATH, {}).separateBooksPaused) return;
+      await separateOwnRecords(why);
+      assignOwnSeries();
+    })
+    .catch((err) => { separationQueued = false; console.warn('[separate] could not separate the businesses:', err.message); });
+  return booksSeparated;
+}
+separateBooksNow('start');
+
 startServer(STARTING_PORT);
+// v1.10.91 (#332) - and the big lists are read ahead (see warmLists).
+warmLists();
 // Fire once after a short delay so the listener is up first; then once a day
 // for users whose server stays up >24h.
 // v1.10.6 — audit L19: async caller. Uncaught rejections logged via

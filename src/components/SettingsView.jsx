@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef } from 'react';
 import { shrinkPicture } from '../utils/shrinkPicture';
-import { getProfile, saveProfile, exportAllData, importData, inspectBackup, getTermsTemplates, getDefaultTermsId, setDefaultTermsId, getLastTermsPreset, saveTermsTemplate, deleteTermsTemplate, getAllProfiles, saveBusinessProfile, deleteBusinessProfile, getRegionMode, setRegionMode, getStockAlertSettings, saveStockAlertSettings, renameNumberSeries, getInvoiceDisplayOptions, saveInvoiceDisplayOptions, getCostCentres, saveCostCentres, setCompanyHidePin, keepOpened, switchBusiness } from '../store';
+import { getProfile, saveProfile, exportAllData, importData, inspectBackup, getTermsTemplates, getDefaultTermsId, setDefaultTermsId, getLastTermsPreset, saveTermsTemplate, deleteTermsTemplate, getAllProfiles, saveBusinessProfile, deleteBusinessProfile, getRegionMode, setRegionMode, getStockAlertSettings, saveStockAlertSettings, renameNumberSeries, renameBusinessOwner, getInvoiceDisplayOptions, saveInvoiceDisplayOptions, getCostCentres, saveCostCentres, setCompanyHidePin, keepOpened, switchBusiness } from '../store';
 import RichEditor from './RichEditor';
 import { htmlLines } from '../utils/invoiceStart';
 import { ensureToken, findOrCreateFolder, uploadJSON } from '../services/googleDrive';
-import { getCountryConfig, getStatesForCountry, validateTaxId, gstinFill, getCountriesForRegion, isModuleEnabled, getPaymentAccounts, createEmptyAccount, maskAccountNumber, reorderAccounts, setDefaultAccount, isValidUpiId, findSameBusiness, copyOfBusiness, businessKeyOf, localToday, decodeGstin } from '../utils';
+import { getCountryConfig, getStatesForCountry, validateTaxId, gstinFill, getCountriesForRegion, isModuleEnabled, getPaymentAccounts, createEmptyAccount, maskAccountNumber, reorderAccounts, setDefaultAccount, isValidUpiId, findSameBusiness, copyOfBusiness, businessKeyOf, localToday, decodeGstin, withFormerDetails } from '../utils';
 import { normaliseLutArn, isLikelyLutArn, lutFyOptions, fyOf } from '../utils/lut';
 // v1.10.36 — lucide's `Image` icon was imported as `Image`, which
 // SHADOWED the browser's `HTMLImageElement` constructor. Reported:
@@ -277,7 +277,12 @@ export default function SettingsView({ onSaved, onOpenTrash }) {
   // v1.10.89 (#279) - another business opened: every panel reads its settings afresh.
   const [bizTick, setBizTick] = useState(0);
   useEffect(() => {
-    const on = () => { setBizTick((n) => n + 1); loadTemplates().catch(() => {}); };
+    const on = () => {
+      setBizTick((n) => n + 1);
+      loadTemplates().catch(() => {});
+      // v1.10.90 - each business has its own low-stock settings.
+      getStockAlertSettings().then((v) => { setStockAlerts(v); setStockSaved(JSON.stringify(v)); }).catch(() => {});
+    };
     window.addEventListener(BUSINESS_SETTINGS_EVENT, on);
     return () => window.removeEventListener(BUSINESS_SETTINGS_EVENT, on);
   }, []);
@@ -454,7 +459,11 @@ export default function SettingsView({ onSaved, onOpenTrash }) {
     e.preventDefault();
     profileSaveRef.current = saveBusinessDetails();
   };
+  // v1.10.91 (#328) - a corrected name or GSTIN is saved with the old one, so
+  // the invoices, purchases and receipts made under it stay this business's.
+  const detailsToSave = () => withFormerDetails(profile, activeBusiness);
   const saveBusinessDetails = async () => {
+    const profile = detailsToSave();
     // v1.10.89 - the books go by GSTIN, so a new business with the GSTIN of a
     // saved one would take that one's place.
     const taken = !businessKeyOf(activeBusiness) && profile.gstin?.trim()
@@ -483,6 +492,9 @@ export default function SettingsView({ onSaved, onOpenTrash }) {
         const list = await getAllProfiles().catch(() => []);
         const entry = copyOfBusiness(list, activeBusiness);
         if (entry && !copyOfBusiness(list, profile)) await saveBusinessProfile({ ...profile, id: entry.id });
+        // v1.10.90 (#326) - its own clients, products and suppliers go along
+        // (after its entry above: the server refuses while the old one is saved).
+        await renameBusinessOwner(activeBusiness, profile).catch(() => {});
         loadBusinessProfiles();
       }
       // v1.10.83 (#112) - and its cost centres.
@@ -529,6 +541,7 @@ export default function SettingsView({ onSaved, onOpenTrash }) {
       if (onSaved) await onSaved(profile);
       // v1.10.55 (#43) — mark this state as the persisted baseline so the
       // unsaved-changes bar disappears.
+      setProfile(profile);
       markProfileSaved(profile);
       toast('Business details saved!', 'success');
       if (!oldKey && newKey) setAskFolderFor(profile);
@@ -1208,7 +1221,7 @@ export default function SettingsView({ onSaved, onOpenTrash }) {
 
       {/* v1.10.83 - Business type (first tab) and Features: FeatureSettings.jsx. */}
       <BusinessTypePanel features={features} />
-      <FeaturesPanel features={features} regionMode={regionMode} />
+      <FeaturesPanel features={features} regionMode={regionMode} canApply={!!businessKeyOf(activeBusiness) || !liveBusiness()} />
 
       {/* v1.10.83 (#112) - only while the feature is on, right under Features. */}
       {isModuleEnabled('costCentres', features.saved.modules) && (

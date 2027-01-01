@@ -1,9 +1,7 @@
 import { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
 import { Maximize2, ArrowLeft, Plus, Trash2, Download, UserPlus, Pencil, Settings, ChevronUp, ChevronDown, GripVertical, MessageCircle, Check, Loader, Truck, Printer, Eye, EyeOff, QrCode, X } from 'lucide-react';
-import { jsPDF } from 'jspdf';
-import html2canvas from '../utils/invoiceCanvas';
 import { saveBill, saveProduct, deleteBill, applyStockChanges, getNextInvoiceNumber, typedNumberInSeries, raiseInvoiceCounter, getTermsTemplates, getDefaultTermsId, setDefaultTermsId, getLastTermsPreset, setLastTermsPreset, saveTermsTemplate, getAllClients, saveClient, getProfile, getAllProducts, getInvoiceDisplayOptions, saveInvoiceDisplayOptions, patchInvoiceDefaults, getAllProfiles, getRegionMode, saveRecurring, getAllRecurring, getAllBills, getEnabledModules, getBusinessType, activePriceLevels, saveReceipt, deleteReceipt, reserveReceiptNo, getAllReceipts } from '../store';
-import { trackedStock, clientPaperPrefs, clientPaperOptions, INVOICE_TYPES, isModuleEnabled, businessKeyOf, GST_DOC_NUMBER, COUNTRIES, deliveryChargeLine, stockEffect, appliedStock, stockDelta, generateEWayBillJSON, formatCurrency, getCountryConfig, getStatesForCountry, getAllUnits, addCustomUnit, removeCustomUnit, getCountriesForRegion, TDS_SECTIONS, TCS_SECTIONS, REMOVED_TCS_SECTIONS, TDS_SECTIONS_2025, TCS_SECTIONS_2025, tdsSectionsFor, tcsSectionsFor, movedSection, sectionOptionLabel, TERMS_PRESETS, getActiveAccounts, getDefaultAccount, getAccountById, getDefaultUnitForMode, filterUnitsByMode, PAPER_SIZES, getPaperSize, computeInvoiceTotals, GST_SPLIT_EXACT, clientYearToDate, htmlHasText, ORDER_DETAIL_FIELDS, invoiceOptionOn, DEFAULT_DECLARATION, decodeGstin, safePageBoundaries, localToday, toLocalIsoDate, parseLocalDate, paymentStatusFor, getStateCode, SALES_INVOICE_TYPES, spreadBillDiscount, amountDue, withReceivedNow, receivedNowPayment, printsCopies, ROUND_OFF_MODES, manualRoundOff, pdfFileName } from '../utils';
+import { trackedStock, clientPaperPrefs, clientPaperOptions, INVOICE_TYPES, isModuleEnabled, businessKeyOf, GST_DOC_NUMBER, COUNTRIES, deliveryChargeLine, stockEffect, appliedStock, stockDelta, generateEWayBillJSON, formatCurrency, getCountryConfig, getStatesForCountry, getAllUnits, addCustomUnit, removeCustomUnit, getCountriesForRegion, TDS_SECTIONS, TCS_SECTIONS, REMOVED_TCS_SECTIONS, TDS_SECTIONS_2025, TCS_SECTIONS_2025, tdsSectionsFor, tcsSectionsFor, movedSection, sectionOptionLabel, TERMS_PRESETS, getActiveAccounts, getDefaultAccount, getAccountById, getDefaultUnitForMode, filterUnitsByMode, PAPER_SIZES, getPaperSize, computeInvoiceTotals, GST_SPLIT_EXACT, clientYearToDate, htmlHasText, ORDER_DETAIL_FIELDS, invoiceOptionOn, DEFAULT_DECLARATION, decodeGstin, safePageBoundaries, localToday, toLocalIsoDate, parseLocalDate, paymentStatusFor, getStateCode, SALES_INVOICE_TYPES, spreadBillDiscount, amountDue, withReceivedNow, receivedNowPayment, printsCopies, ROUND_OFF_MODES, manualRoundOff, pdfFileName, isPurchaseOfGoodsTds, belongsToProfile } from '../utils';
 import { receiptForPayment, withNextReceiptNo } from '../utils/bankMatch';
 import { PAID_MODES, lastPaidMode, rememberPaidMode } from './askPaidMode';
 import { restAfter } from '../utils/splitPayment';
@@ -84,6 +82,7 @@ import { lastBilledRate, lineStock, hsnSuggestions, salePriceHistory, recentPric
 import { useInvoiceCards, InvoiceCard, useLineDrag } from './InvoiceCards';
 import { placeAt } from '../utils/invoiceCards';
 import { withPdfText } from '../utils/pdfText';
+import { loadPicture, placeOnLetterhead } from '../utils/letterheadPage';
 
 // Load draft from sessionStorage
 function loadDraft() {
@@ -2119,9 +2118,12 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
   // This client's sales so far this financial year, for the ₹50L threshold of
   // 194Q / 206C(1H). Not stored in invoiceOptions (it changes with every
   // invoice); fed to the calculation only.
+  // v1.10.90 - this business's bills only: a client of the same name at
+  // another business does not count towards this one's threshold.
+  const ownBills = useMemo(() => allBillsForCredit.filter((b) => belongsToProfile(b, profile)), [allBillsForCredit, profile]);
   const clientYtd = useMemo(
-    () => clientYearToDate(allBillsForCredit, client?.name, details?.invoiceDate, editingBill?.id),
-    [allBillsForCredit, client?.name, details?.invoiceDate, editingBill?.id],
+    () => clientYearToDate(ownBills, client?.name, details?.invoiceDate, editingBill?.id),
+    [ownBills, client?.name, details?.invoiceDate, editingBill?.id],
   );
   const totals = useMemo(() => computeInvoiceTotals({
     items, profile, client, details, showGST, taxInclusive,
@@ -2430,9 +2432,9 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
   const cnFromSerials = useMemo(() => {
     const ref = String(details.originalInvoiceRef || '').trim().toLowerCase();
     if (invoiceType !== 'credit-note' || !ref) return null;
-    const inv = allBillsForCredit.find((b) => b.invoiceType !== 'credit-note' && String(b.invoiceNumber || '').trim().toLowerCase() === ref);
+    const inv = ownBills.find((b) => b.invoiceType !== 'credit-note' && String(b.invoiceNumber || '').trim().toLowerCase() === ref);
     return inv ? new Map((inv.data?.items || []).filter((it) => it.serialNo).map((it) => [it.id, it.serialNo])) : null;
-  }, [invoiceType, details.originalInvoiceRef, allBillsForCredit]);
+  }, [invoiceType, details.originalInvoiceRef, ownBills]);
   const addDeliveryCharge = () => {
     if (hasDeliveryCharge) return;
     setItems((prev) => [...prev, deliveryChargeLine(prev)]);
@@ -3438,6 +3440,9 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
 
   // archive: the copy kept in Saved Invoices, which carries no REPRINT stamp.
   const __buildPDFInner = async (printSettings, archive = false, spacerFit = {}, forPrint = false) => {
+    // v1.10.91 (ERR-134) - the PDF makers (~600 KB) load when a PDF is made,
+    // not with the app, so the first screen opens sooner.
+    const [{ jsPDF }, { default: html2canvas }] = await Promise.all([import('jspdf'), import('../utils/invoiceCanvas')]);
 
     // v1.10.46 — Hoisted from line ~2133 to fix the v1.10.45 regression
     // where `isHeaderOn` / `isFooterOn` (introduced in v1.10.45 for the
@@ -3676,6 +3681,8 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
           inv.style.width = `${scalePlan.layoutWidthMm}mm`;
           inv.style.overflow = 'visible'; inv.style.minHeight = 'unset';
           inv.style.border = 'none'; inv.style.boxShadow = 'none'; inv.style.borderRadius = '0';
+          // v1.10.91 (#343) - the letterhead is drawn under each page below, not captured with the invoice.
+          inv.style.backgroundImage = 'none';
           // v1.9.2 — add printing-mode class so CSS rules force darker colours
           // in the PDF capture. Fixes user complaint that A4/A5 output had
           // very-light gray text that faded on paper printers. Users can
@@ -3716,6 +3723,16 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
     const mBottom = Math.max(0, Number(printSettings.marginBottom) || 0);
     const mLeft = Math.max(0, Number(printSettings.marginLeft) || 0);
     const mRight = Math.max(0, Number(printSettings.marginRight) || 0);
+
+    // v1.10.91 (#343) - the letterhead fills each page; the margins move only
+    // the invoice. Not on paper that already has it printed, nor on a receipt roll.
+    const letterheadSrc = !isThermalPdf && printSettings.letterheadEnabled && !printSettings.letterheadOnPaper ? printSettings.letterheadImage : '';
+    let letterhead = null;
+    if (letterheadSrc) {
+      try { letterhead = await loadPicture(letterheadSrc); } catch (e) { toast(`${e.message} The invoice is made without it.`, 'warning'); }
+    }
+    const imgMime = imgFormat === 'PNG' ? 'image/png' : 'image/jpeg';
+    const place = (canvas, x, y, w, h) => placeOnLetterhead({ canvas, letterhead, x, y, w, h, pageW: pdfWidth, pageH: pdfPageHeight, mime: imgMime, quality: jpegQuality });
 
     // v1.10.10 — PDF Font Scale now applies at the PDF-placement layer,
     // not just via CSS on the preview. Prior fix (v1.10.9) set an inline
@@ -3786,7 +3803,6 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
     if (fitsOnePage) {
       // Single-page fits — no cropping needed. Page 1 has no header/footer
       // bands so we can use the full page height (no v1.10.45 reserve).
-      const mainImg = mainCanvas.toDataURL(imgFormat === 'PNG' ? 'image/png' : 'image/jpeg', jpegQuality);
       const fit = paperCfg.kind === 'thermal' ? 1 : Math.min(1, contentHeightFull / scaledImgHeight);
       const finalH = paperCfg.kind === 'thermal' ? Math.min(scaledImgHeight, contentHeightFull) : scaledImgHeight * fit;
       const finalW = contentWidth * fit;
@@ -3812,8 +3828,9 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
           compress: true,
         }));
       }
-      pdf.addImage(mainImg, imgFormat, finalX, contentYOffset, finalW, finalH, undefined, 'MEDIUM');
-      pageRecipes.push({ img: mainImg, y: contentYOffset, h: finalH, x: finalX, w: finalW });
+      const placed = place(mainCanvas, finalX, contentYOffset, finalW, finalH);
+      pdf.addImage(placed.img, imgFormat, placed.x, placed.y, placed.w, placed.h, undefined, 'MEDIUM');
+      pageRecipes.push(placed);
     } else {
       // v1.10.8 multi-page path — snap page breaks to safe DOM row boundaries.
       //
@@ -3883,12 +3900,12 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
         ctx.fillStyle = '#ffffff';
         ctx.fillRect(0, 0, tmp.width, cropHeight);
         ctx.drawImage(mainCanvas, 0, -start);
-        const pageImg = tmp.toDataURL(imgFormat === 'PNG' ? 'image/png' : 'image/jpeg', jpegQuality);
         const pageMmHeight = (cropHeight * contentWidth) / mainCanvas.width;
         if (i > 0) pdf.addPage();
         const yForThisPage = contentYOffset + (i > 0 ? pageHeaderReserve : 0);
-        pdf.addImage(pageImg, imgFormat, contentXOffset, yForThisPage, contentWidth, pageMmHeight, undefined, 'MEDIUM');
-        pageRecipes.push({ img: pageImg, y: yForThisPage, h: pageMmHeight, x: contentXOffset, w: contentWidth });
+        const placed = place(tmp, contentXOffset, yForThisPage, contentWidth, pageMmHeight);
+        pdf.addImage(placed.img, imgFormat, placed.x, placed.y, placed.w, placed.h, undefined, 'MEDIUM');
+        pageRecipes.push(placed);
       }
     }
 
@@ -3905,11 +3922,11 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
         ...captureOptions(pageEl),
         onclone: (cd) => { showHiddenPaneInClone(cd); cd.querySelectorAll('*').forEach(n => { n.style.letterSpacing = '0px'; n.style.wordSpacing = '0px'; }); }
       });
-      const extraImg = c.toDataURL(imgFormat === 'PNG' ? 'image/png' : 'image/jpeg', jpegQuality);
       const extraH = Math.min((c.height * pdfWidth) / c.width, extraMaxH);
       pdf.addPage();
-      pdf.addImage(extraImg, imgFormat, 0, extraYOffset, pdfWidth, extraH, undefined, 'MEDIUM');
-      pageRecipes.push({ img: extraImg, y: extraYOffset, h: extraH });
+      const placed = place(c, 0, extraYOffset, pdfWidth, extraH);
+      pdf.addImage(placed.img, imgFormat, placed.x, placed.y, placed.w, placed.h, undefined, 'MEDIUM');
+      pageRecipes.push(placed);
     }
 
     // v1.10.3 — scalerEl restoration moved to outer buildPDF's `finally`
@@ -6632,6 +6649,16 @@ export default function InvoiceGenerator({ onBack, onNew, profile: profileProp, 
                           onChange={(e) => setInvoiceOptions(prev => ({ ...prev, tdsRate: e.target.value }))}
                           placeholder="Rate %" />
                       </div>
+                    )}
+                    {/* v1.10.90 - say what TDS comes to; under Purchase of goods it is 0 until the buyer passes ₹50 lakh a year, which looked like "TDS does not print". */}
+                    {invoiceOptions.showTDS && (
+                      <p className="field-hint" data-testid="tds-amount-hint" style={{ margin: '0.4rem 0 0' }}>
+                        {totals.tdsAmount > 0
+                          ? `TDS on this invoice: ${formatCurrency(totals.tdsAmount, invoiceOptions.currency || baseCurrency)}, printed below the total.`
+                          : isPurchaseOfGoodsTds(invoiceOptions.tdsSection || tdsList[0].code)
+                            ? `TDS on this invoice: ${formatCurrency(0, invoiceOptions.currency || baseCurrency)}, so it does not print. Under Purchase of goods, TDS is only on what this client buys above ₹50 lakh in the year (so far ${formatCurrency(clientYtd || 0, 'INR')}). For services or contract work, pick that section instead.`
+                            : `TDS on this invoice: ${formatCurrency(0, invoiceOptions.currency || baseCurrency)}, so it does not print. Enter a rate above 0.`}
+                      </p>
                     )}
                   </div>
                 )}
