@@ -5088,3 +5088,8 @@ html[data-theme="dark"][data-amoled="true"] .data-table td:last-child {
 html[data-theme="dark"][data-amoled="true"] .data-table tr:hover td {
   background: rgba(255, 255, 255, 0.05);
 }
+
+html[data-theme="dark"][data-amoled="true"] .data-table tr.row-overdue td:last-child,
+html[data-theme="dark"][data-amoled="true"] .data-table tr.row-warning td:last-child {
+  background-color: #121212 !important;
+}
