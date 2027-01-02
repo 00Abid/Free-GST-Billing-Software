@@ -22,7 +22,6 @@ export default function AppearanceSettings() {
   const readA11y = () => Object.fromEntries(A11Y.map((a) => [a.id, getA11y(a.id)]));
   const [a11y, setA11yState] = useState(readA11y);
   const [themeMode, setThemeModeState] = useState(getThemeMode);
-<<<<<<< HEAD
   const isWindowsApp = typeof window !== 'undefined' && !!window.chrome?.webview;
   const [trayOnClose, setTrayOnClose] = useState(true);
   useEffect(() => {
@@ -36,8 +35,6 @@ export default function AppearanceSettings() {
     try { wv.postMessage('trayOnClose:get'); } catch { }
     return () => wv.removeEventListener?.('message', onMsg);
   }, []);
-=======
->>>>>>> origin/main
   // The gear menu at the top switches these too.
   useEffect(() => {
     const sync = () => setA11yState(readA11y());

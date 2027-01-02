@@ -1,7 +1,8 @@
 import { useState, useEffect, useMemo } from 'react';
 import { BarChart3, ArrowLeft, Download, FileText } from 'lucide-react';
 import { getAllBills, getProfile } from '../store';
-import { formatCurrency, SALES_INVOICE_TYPES, isCancelledBill, belongsToProfile, getFYOptions } from '../utils';
+import { formatCurrency, SALES_INVOICE_TYPES, isCancelledBill, belongsToProfile, getFYOptions, salesSign, amountDue } from '../utils';
+import { billInInr } from '../utils/fx';
 import PageHeader from './PageHeader';
 import { toast } from './Toast';
 
@@ -49,10 +50,14 @@ export default function MonthlySalesView() {
         map.set(ym, { ym, label, total: 0, gst: 0, paid: 0, bills: [] });
       }
       const row = map.get(ym);
+      const sign = salesSign(b);
       const t = bd.totals || b.totals || {};
-      const total = Number(t.grandTotal ?? t.total ?? bd.grandTotal ?? b.grandTotal ?? bd.total ?? b.total ?? 0) || 0;
-      const gst = (Number(t.cgst) || 0) + (Number(t.sgst) || 0) + (Number(t.igst) || 0) + (Number(t.utgst) || 0);
-      const paid = Math.min(Number(bd.paidAmount ?? b.paidAmount ?? bd.paid ?? b.paid ?? 0) || 0, total);
+      const rawTotal = Number(t.grandTotal ?? t.total ?? bd.grandTotal ?? b.grandTotal ?? bd.total ?? b.total ?? 0) || 0;
+      const total = billInInr(rawTotal, b, profile) * sign;
+      const rawGst = (Number(t.cgst) || 0) + (Number(t.sgst) || 0) + (Number(t.igst) || 0) + (Number(t.utgst) || 0);
+      const gst = billInInr(rawGst, b, profile) * sign;
+      const pending = Math.max(0, billInInr(amountDue(b), b, profile)) * sign;
+      const paid = total - pending;
       const clientName = (bd.client?.name || b.client?.name || bd.clientName || b.clientName || '-').trim();
       row.total += total;
       row.gst += gst;
@@ -64,7 +69,7 @@ export default function MonthlySalesView() {
         clientName,
         amount: total,
         paid,
-        pending: Math.max(0, total - paid),
+        pending,
       });
     }
     return [...map.values()]
@@ -309,7 +314,7 @@ export default function MonthlySalesView() {
           <p className="text-muted">No sales invoices found yet.</p>
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))', gap: '0.85rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 340px), 1fr))', gap: '0.85rem' }}>
           {monthlySummaries.map((m) => (
             <div key={m.ym} className="glass-panel" style={{ padding: '1rem 1.15rem', cursor: 'pointer', border: '1px solid var(--border)' }}
               onClick={() => setSelectedYm(m.ym)}>

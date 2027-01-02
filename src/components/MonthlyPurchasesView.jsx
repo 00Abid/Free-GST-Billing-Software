@@ -2,6 +2,7 @@ import { useState, useEffect, useMemo } from 'react';
 import { ShoppingCart, ArrowLeft, Download, FileText } from 'lucide-react';
 import { getAllPurchases, getProfile } from '../store';
 import { formatCurrency, belongsToProfile, getFYOptions } from '../utils';
+import { purchaseOwed } from '../utils/purchasePayments';
 import PageHeader from './PageHeader';
 import { toast } from './Toast';
 
@@ -49,7 +50,8 @@ export default function MonthlyPurchasesView() {
       const row = map.get(ym);
       const total = Number(p.totalAmount ?? p.grandTotal ?? p.total ?? 0) || 0;
       const gst = Number(p.totalTax ?? p.taxAmount ?? ((Number(p.cgst) || 0) + (Number(p.sgst) || 0) + (Number(p.igst) || 0))) || 0;
-      const paid = Math.min(Number(p.paidAmount ?? p.paid ?? 0) || 0, total);
+      const pending = Math.max(0, purchaseOwed(p));
+      const paid = Math.max(0, total - pending);
       const supplierName = (p.supplierName || p.vendorName || p.supplier?.name || '-').trim();
       row.total += total;
       row.gst += gst;
@@ -62,7 +64,7 @@ export default function MonthlyPurchasesView() {
         gst,
         amount: total,
         paid,
-        pending: Math.max(0, total - paid),
+        pending,
       });
     }
     return [...map.values()]
@@ -312,7 +314,7 @@ export default function MonthlyPurchasesView() {
           <p className="text-muted">No purchase bills found yet.</p>
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(420px, 1fr))', gap: '0.85rem' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 340px), 1fr))', gap: '0.85rem' }}>
           {monthlySummaries.map((m) => (
             <div key={m.ym} className="glass-panel" style={{ padding: '1rem 1.15rem', cursor: 'pointer', border: '1px solid var(--border)' }}
               onClick={() => setSelectedYm(m.ym)}>
