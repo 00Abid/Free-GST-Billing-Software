@@ -380,7 +380,6 @@ function App() {
     let cancelled = false;
     let saveTimer = null;
     const compute = async () => {
-      bellLooked.current = { at: Date.now(), key: profileKey };
       try {
         const [bills, products, stockAlertCfg, templates] = await Promise.all([
           getAllBills().catch(() => []),
@@ -422,6 +421,9 @@ function App() {
         // (v1.10.88 - unless switched off in Settings -> Features -> Reminders.)
         const backup = want('backup') ? backupReminder(readBackupCopy(today), today) : null;
         const more = findReminders({ bills, templates, clients, receipts, purchases, statements, modules, profile: prof });
+        if (cancelled) return;
+        // Stamped only once shown (review): a look cut short by a screen change must not skip the next one.
+        bellLooked.current = { at: Date.now(), key: profileKey };
         setNotifications({ overdue, dueSoon, lowStock, filings, autoFire, recurringDue, expiring, expired, expiryDays: Number(stockAlertCfg?.expiryDays ?? 90), backup, ...more });
       } catch { /* offline / server down — leave previous counts */ }
     };
@@ -1596,7 +1598,7 @@ function App() {
             onNewInvoice={handleNewInvoice} onEditInvoice={handleEditInvoice} onView={setCurrentView}
             onNewPurchase={handleNewPurchase} onRecordPayment={handleRecordPayment}
             onNewClient={() => setQuickAdd({ kind: 'client' })} onNewExpense={handleNewExpense} onCashEntry={handleCashEntry}
-            onSettings={openSettingsSection} onDarkMode={() => setDarkMode(d => !d)}
+            onSettings={openSettingsSection} onDarkMode={() => setThemeMode((m) => (m === 'light' ? 'dark' : 'light'))}
             onShortcuts={() => setShowShortcutsHelp(true)} onUpdate={() => setShowUpdateModal(true)} onOpenDocs={openDocs} />
         </Suspense>
       )}

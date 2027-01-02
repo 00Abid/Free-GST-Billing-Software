@@ -7,27 +7,88 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
-## [Unreleased] - planned for Saturday 2 January 2027 (v1.10.91)
+## [1.10.91] - 2027-01-02
+
+### How to update
+
+**Current version:** 1.10.90  →  **New version:** 1.10.91
+
+The first start after this update may take a few seconds longer, once: it
+tidies the books so that every later start is faster.
+
+#### If the in-app Update button works for you (1.10.73 and later)
+1. Open the app and click **Update to v1.10.91** in the menu, or
+   **Settings → App & updates → Update Now**.
+2. A progress screen shows while it updates. When it says it is done, reload
+   the page.
+
+#### Installed with the Windows Setup
+Click **Update Now** in the app (or right-click the icon near the clock →
+**Check for updates**). Nothing to download by hand. If the update stops,
+download `Free-GST-Billing-Windows-Setup.exe` from the Releases page and run
+it once.
+
+#### On 1.10.72 or older
+Use the launcher: **More options → Update to the latest version**, then
+**Open App**.
+
+#### If that does not work (or you are unsure)
+1. Download `Free-GST-Billing.zip` from the
+   [Releases page](https://github.com/IamRamgarhia/Free-GST-Billing-Software/releases/latest).
+2. Close the app (**Settings → App & updates → Stop Server**, or the launcher's
+   **More options → Stop the app**).
+3. **Right-click the ZIP → Extract All.** Do not open anything while still inside the ZIP.
+4. Extract over your existing Free GST Billing folder, replacing files when asked.
+5. Double-click **Free GST Billing - WINDOWS**.
+
+#### No internet on this PC
+Download `Free-GST-Billing.zip` on another computer, copy it over, then
+**Settings → App & updates → Update from a file**.
+
+#### Mac
+Use the **Update** button in the app. **Never drag the new folder over the
+old one on a Mac**: Finder's Replace swaps the whole folder, including
+`_system/data` with your invoices. Step by step:
+[Updating on a Mac](https://dicecodes.com/free-gst-software-documentation/update.html#mac).
+
+#### Linux / NAS
+Run `update-unix.sh` from the `_system` folder, or extract the new ZIP over
+the old folder. Restart the app afterwards. The `.deb` and the AppImage:
+download the new file and install or use it instead of the old one.
+**Docker:** put `1.10.91` in the `image:` line of your `docker-compose.yml`,
+then `docker compose pull` and `docker compose up -d`.
+
+Your invoices, clients, products and settings are never touched by an update;
+a backup is made first.
+
+New features come **once a month**, on the first Saturday; the next one is planned for **Saturday 6 February 2027**. Bug fixes come **every week** (the next on **Saturday 9 January 2027**), and urgent fixes straight away.
+
+If the app helps you, a ⭐ on [GitHub](https://github.com/IamRamgarhia/Free-GST-Billing-Software) helps other businesses find it.
 
 ### Added
 - A "Signature on the stamp" layout prints your signature over your stamp. Choose it in Settings → Business, under the signature and stamp pictures (#341, thanks @Sohail099).
 
 ### Fixed
 - GSTR-1 JSON: a credit note to an unregistered buyer goes in Table 9B when its original invoice was B2C Large, also from an earlier month. The limit is the one on the invoice's date (#334, thanks @davidcelekli).
-- The app no longer sits on "Starting again..." when it opens with two or more businesses and big books (#332, #347).
+- GSTR-1 CSV and Excel: the B2B and CDNR files say reverse charge, and SEZ or deemed export as the invoice type, the same as the JSON. They said "N" and "Regular" for every invoice (#352, thanks @davidcelekli).
+- The app no longer sits on "Starting again..." when it opens with two or more businesses and big books (#332, #347, #356).
+- A new invoice never gets a number that is already used: after you change a saved invoice's number by hand, the next invoice skips it (#366).
+- ZIP download on Windows: clicking the app's icon while it is open brings the open window to the front instead of opening a second one (#364).
 - The app opens much faster with big books: work that only needs to happen once no longer runs at every start, and big lists are read once in the background instead of again and again. Tested with 5,000 bills: the app answers in under half a second instead of 7-17 seconds, the bills list shows in 1-4 seconds instead of 11-36, and the screen no longer freezes while it starts.
+- The invoice list opens fast with thousands of invoices: the first 200 are shown, with **Show 200 more** and **Show all** under them (totals, search, filters and Select all still cover every invoice). Tested with 3,000 invoices: about 1 second instead of 7, and about 5 seconds instead of 50 on a slow PC, with or without a graphics card.
 - If the app's screens cannot load, you see "The app could not load" with Copy details and Try again, not a white window.
 - Windows app: if the window's browser part does not start in 60 seconds, the app opens in Edge instead of waiting for ever. Clicking the icon while the app is closing opens it again.
 - ZIP download: the one-time Node.js setup on the first start now shows its window, so you can see the progress and answer its question.
 - Print on the Receipts page opens the print box again, and both payment receipts show the business logo (#348).
 - A two-digit year in a date box means 20xx: typing 26 gives 2026, not 0026 (#333).
-- A pre-printed letterhead fills every page of the PDF and the print, and the print margins move only the invoice. New option for paper that already has the letterhead printed: nothing is printed for it and the app's header stays off (#343).
+- A pre-printed letterhead fills every page of the PDF, the print, the WhatsApp PDF and Bulk PDF, and the print margins move only the invoice. New option for paper that already has the letterhead printed: nothing is printed for it and the app's header stays off (#343).
 - A client list imported from a CSV keeps each client's City and PIN code, and the sample file and the export have both columns (#345).
 - Changing a business's name (or correcting its GSTIN) no longer hides all its invoices, purchases, receipts and expenses. The business remembers its old name and GSTIN, and old invoices keep printing the name they were made with (#328).
 - The January-March TCS and TDS returns (Form 27EQ on 15 May, Form 26Q on 31 May) no longer drop out of the bell on 1 May (#327, thanks @imeerkhurram).
 - A blank entry in the clients list no longer breaks client groups (#301, thanks @kaileyventures).
 
 ### Security
+- DOMPurify 3.5.2 (used when showing imported text) with its latest hardening fixes; fflate and the Inter font updated too (#358).
 - Build tools only (nothing in the app you install changes): the offline-cache builder now uses glob 15, which closes the minimatch (GHSA-c859-jr93-m5j4) and glob (GHSA-3g3m-2fjr-6pw4) alerts; semver is updated too. `npm audit` finds 0 issues.
 
 ---
